@@ -27,6 +27,9 @@ export type Overview = {
   timeLeft: string;
   spentMonth: number;
   savedMonth: number;
+  savedTotal: number;
+  gpuHoursTotal: number;
+  savedSince: string;
   streakDays: number;
   counts: Record<string, number>;
   projects: ProjectRow[];
@@ -105,10 +108,29 @@ function providerName(id: string, providers: Map<string, Row>) {
   return providers.get(id)?.name ?? id;
 }
 
+// A run the provider accepted but has not given a machine yet: it is in the provider's queue, not working.
+// With heartbeats ("beats") the machine reports in ("heard"); without them, the provider's own state says so.
+const stillWaiting = (a: Row) => !a.ended_at &&
+  (a.external_ref?.beats ? !a.external_ref?.heard : ["submitted", "queued"].includes(a.status));
+
+/** If every live run of a running job is still waiting for a machine: where, and for how many seconds. */
+function waitingFor(job: Row, attempts: Row[], providers: Map<string, Row>): { where: string; seconds: number } | null {
+  if (job.status !== "running") return null;
+  const live = attempts.filter((a) => !a.ended_at);
+  if (!live.length || !live.every(stillWaiting)) return null;
+  const since = Math.min(...live.map((a) => new Date(a.started_at).getTime()));
+  return {
+    where: [...new Set(live.map((a) => providerName(a.provider_id, providers)))].join(" + "),
+    seconds: Math.max(0, (Date.now() - since) / 1000),
+  };
+}
+
 function explain(job: Row, attempts: Row[], providers: Map<string, Row>): string {
   const ordered = [...attempts].sort((a, b) => a.started_at.localeCompare(b.started_at));
   const current = ordered.filter((a) => ["submitted", "queued", "running"].includes(a.status));
   const used = [...new Set(ordered.map((a) => a.provider_id))];
+  const waiting = waitingFor(job, attempts, providers);
+  if (waiting) return `Waiting for a machine on ${waiting.where} · ${duration(waiting.seconds)} in its queue · not started yet`;
   switch (job.status) {
     case "running": {
       const where = [...new Set(current.map((a) => providerName(a.provider_id, providers)))].join(" + ");
@@ -140,6 +162,14 @@ async function load() {
   const monthStart = new Date();
   monthStart.setUTCDate(1);
   monthStart.setUTCHours(0, 0, 0, 0);
+  // Every attempt ever, for the all-time savings card. Read in pages: the API returns 1000 rows at most.
+  const allAttempts: Row[] = [];
+  for (let from = 0; from < 20000; from += 1000) {
+    const page = await db.from("attempts").select("gpu_seconds,cost_usd,market_cost_usd,started_at")
+      .order("started_at").range(from, from + 999);
+    allAttempts.push(...((page.data ?? []) as Row[]));
+    if ((page.data ?? []).length < 1000) break;
+  }
   const [jobs, providers, projects, credits, monthAttempts] = await Promise.all([
     db.from("jobs").select("*").order("created_at", { ascending: false }).limit(40),
     db.from("providers").select("*").order("id"),
@@ -153,6 +183,7 @@ async function load() {
     projects: new Map(((projects.data ?? []) as Row[]).map((p) => [p.id, p])),
     credits: (credits.data ?? []) as Row[],
     monthAttempts: (monthAttempts.data ?? []) as Row[],
+    allAttempts,
   };
 }
 
@@ -162,7 +193,8 @@ async function attemptsFor(jobIds: string[]) {
   const shards = ((await db.from("shards").select("id,job_id").in("job_id", jobIds)).data ?? []) as Row[];
   const shardJob = new Map(shards.map((s) => [s.id, s.job_id]));
   const attempts = shards.length
-    ? (((await db.from("attempts").select("*").in("shard_id", shards.map((s) => s.id))).data ?? []) as Row[])
+    ? ((((await db.from("attempts").select("*").in("shard_id", shards.map((s) => s.id))).data ?? []) as Row[])
+        .filter((a) => a.message !== "not started: withdrawn"))
     : [];
   const byJob = new Map<string, Row[]>();
   for (const a of attempts) {
@@ -174,7 +206,7 @@ async function attemptsFor(jobIds: string[]) {
 }
 
 export async function overview(): Promise<Overview> {
-  const { jobs, providers, projects, credits, monthAttempts } = await load();
+  const { jobs, providers, projects, credits, monthAttempts, allAttempts } = await load();
   const visible = jobs.filter(
     (j) => projects.get(j.project_id)?.slug !== "tierhopper-smoke" &&
       !(j.status === "cancelled" && secondsSince(j.finished_at) > 86400) &&
@@ -183,8 +215,9 @@ export async function overview(): Promise<Overview> {
   const attempts = await attemptsFor(visible.map((j) => j.id));
   const pace = await paceByJob(visible, attempts);
   const rows: ProjectRow[] = visible.map((j) => {
-    const st = STATUS[j.status] ?? { key: "wait", label: j.status };
-    const secs = pace.get(j.id) ?? eta(j);
+    const waiting = waitingFor(j, attempts.get(j.id) ?? [], providers);
+    const st = waiting ? { key: "wait" as const, label: "Waiting" } : STATUS[j.status] ?? { key: "wait", label: j.status };
+    const secs = waiting ? null : pace.get(j.id) ?? eta(j);
     return {
       id: j.id,
       name: j.name,
@@ -199,7 +232,7 @@ export async function overview(): Promise<Overview> {
       startedAt: j.started_at ?? j.created_at,
       finishedAt: j.finished_at ?? null,
       etaSeconds: secs,
-      eta: j.status === "done" ? "" : j.status === "queued" ? "in line" : secs == null ? "—" : `${duration(secs)} left`,
+      eta: j.status === "done" ? "" : j.status === "queued" ? "in line" : waiting ? "in the provider's queue" : secs == null ? "—" : `${duration(secs)} left`,
       approval: j.status === "awaiting_approval"
         ? { reason: j.estimate?.approval?.reason ?? "", paid: !!j.estimate?.approval?.paid }
         : undefined,
@@ -214,6 +247,11 @@ export async function overview(): Promise<Overview> {
   const spentMonth = monthAttempts.reduce((s, a) => s + Number(a.cost_usd || 0), 0);
   const savedMonth = monthAttempts.reduce((s, a) => s + savedOn(a), 0);
   const gpuHoursMonth = monthAttempts.reduce((s, a) => s + Number(a.gpu_seconds || 0), 0) / 3600;
+  const savedTotal = allAttempts.reduce((s, a) => s + savedOn(a), 0);
+  const gpuHoursTotal = allAttempts.reduce((s, a) => s + Number(a.gpu_seconds || 0), 0) / 3600;
+  const savedSince = allAttempts.length
+    ? new Date(allAttempts[0].started_at).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
+    : "";
   const paidDays = monthAttempts.filter((a) => Number(a.cost_usd) > 0).map((a) => new Date(a.started_at).getTime());
   const firstUse = Math.min(...monthAttempts.map((a) => new Date(a.started_at).getTime()), now());
   const streakFrom = paidDays.length ? Math.max(...paidDays) : firstUse;
@@ -265,7 +303,7 @@ export async function overview(): Promise<Overview> {
   const milestones = [10, 25, 50, 100].map((m) => ({ label: `$${m}`, hit: savedMonth >= m }));
   return {
     progress, timeLeft: active.length ? duration(timeLeft) : "—", spentMonth, savedMonth, streakDays, counts, projects: rows,
-    credits: creditRows, milestones, gpuHoursMonth, moves,
+    credits: creditRows, milestones, gpuHoursMonth, moves, savedTotal, gpuHoursTotal, savedSince,
   };
 }
 
@@ -285,7 +323,7 @@ export type JobDetail = {
   saved: number;
   startedAt: string | null;
   finishAt: string | null;
-  journey: { provider: string; name: string; color: string; seconds: number; current: boolean }[];
+  journey: { provider: string; name: string; color: string; seconds: number; current: boolean; waiting: boolean }[];
   remainingSeconds: number;
   stops: { provider: string; name: string; color: string; share: number; seconds: number; why: string }[];
   events: { ts: string; type: string; text: string }[];
@@ -322,14 +360,15 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
   const providers = new Map((((await db.from("providers").select("id,name")).data ?? []) as Row[]).map((p) => [p.id, p]));
   const attempts = ((await attemptsFor([id])).get(id) ?? []).sort((a, b) => a.started_at.localeCompare(b.started_at));
   const events = ((await db.from("events").select("ts,type,payload").eq("job_id", id).order("ts").limit(300)).data ?? []) as Row[];
-  const st = STATUS[job.status] ?? { key: "wait", label: job.status };
+  const waiting = waitingFor(job, attempts, providers);
+  const st = waiting ? { key: "wait" as const, label: "Waiting" } : STATUS[job.status] ?? { key: "wait", label: job.status };
   const latestAttempt = attempts[attempts.length - 1];
   const metrics = latestAttempt
     ? (((await db.from("metrics").select("ts,gpu_util,vram_used_mb,vram_total_mb,progress").eq("attempt_id", latestAttempt.id)
         .order("ts", { ascending: false }).limit(120)).data ?? []) as Row[])
     : [];
   const paced = job.status === "running" ? paceEta(metrics, Number(job.progress) || 0) : null;
-  const secs = paced ?? eta(job);
+  const secs = waiting ? null : paced ?? eta(job);  // nothing has run yet: there is no time left to state
   const cnt = counter(job);
   // Pace in the job's own unit, e.g. "about 2.4 pages per minute".
   let paceText: string | null = null;
@@ -352,6 +391,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
     color: PROVIDER_COLOR[a.provider_id] ?? "var(--brand)",
     seconds: attemptSeconds(a),
     current: !a.ended_at,
+    waiting: stillWaiting(a) || (!!a.ended_at && !Number(a.gpu_seconds) && a.end_reason !== "completed" && !a.external_ref?.heard && !!a.external_ref?.beats),
   }));
   const byProvider = new Map<string, { seconds: number; share: number; whys: string[] }>();
   for (const a of attempts) {
@@ -372,12 +412,12 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
     status: job.status,
     statusKey: st.key,
     statusLabel: st.label,
-    line: "",
+    line: waiting ? `Waiting for a machine on ${waiting.where} · ${duration(waiting.seconds)} in its queue · not started yet` : "",
     runningFor: duration(started ? ((job.finished_at ? new Date(job.finished_at).getTime() : now()) - new Date(started).getTime()) / 1000 : null),
     progress: Number(job.progress) || 0,
     count: cnt?.label ?? null,
     pace: paceText,
-    timeLeft: job.status === "done" ? "0m" : duration(secs),
+    timeLeft: job.status === "done" ? "0m" : waiting ? "not started" : duration(secs),
     providersUsed: new Set(attempts.map((a) => a.provider_id)).size,
     saved: attempts.reduce((s, a) => s + savedOn(a), 0),
     startedAt: started,

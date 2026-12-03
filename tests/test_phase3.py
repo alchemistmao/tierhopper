@@ -1,7 +1,7 @@
 from datetime import timedelta
 from pathlib import Path
 
-from test_service import EXAMPLE, FakeAdapter, make
+from test_service import EXAMPLE, FakeAdapter, FakeBlobs, make
 
 from tierhopper.models import Attempt, AttemptStatus, EndReason, Event, ProviderStatus, now
 from tierhopper.routing import plan_route
@@ -48,7 +48,7 @@ def test_paid_provider_only_after_approval(tmp_path, monkeypatch):
     modal = FakeAdapter("modal", [], resets_in_days=1, fail_submit=True)
     kaggle = FakeAdapter("kaggle", [], resets_in_days=5, fail_submit=True)
     runpod = FakeAdapter("runpod", [], resets_in_days=30)
-    th, store = make(tmp_path, modal, kaggle)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
     th.adapter_factory = {"modal": modal, "kaggle": kaggle, "runpod": runpod}.__getitem__
     rp = store.get_provider("runpod")
     store.upsert_provider(rp.model_copy(update={"status": ProviderStatus.ACTIVE, "adapter": "runpod"}))
@@ -69,7 +69,7 @@ def test_denying_paid_keeps_waiting_for_free(tmp_path, monkeypatch):
     modal = FakeAdapter("modal", [], resets_in_days=1, fail_submit=True)
     kaggle = FakeAdapter("kaggle", [], resets_in_days=5, fail_submit=True)
     runpod = FakeAdapter("runpod", [], resets_in_days=30)
-    th, store = make(tmp_path, modal, kaggle)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
     th.adapter_factory = {"modal": modal, "kaggle": kaggle, "runpod": runpod}.__getitem__
     rp = store.get_provider("runpod")
     store.upsert_provider(rp.model_copy(update={"status": ProviderStatus.ACTIVE, "adapter": "runpod"}))
@@ -111,7 +111,7 @@ def test_queue_time_from_running_events(tmp_path):
 def test_pause_and_resume(tmp_path):
     modal = FakeAdapter("modal", [], resets_in_days=1)
     kaggle = FakeAdapter("kaggle", [], resets_in_days=5)
-    th, store = make(tmp_path, modal, kaggle)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
     job_id = th.submit_job(EXAMPLE)["job_id"]
     assert th.pause(job_id)["status"] == "paused"
     assert th.tick()["dispatched"] == 0
@@ -122,7 +122,7 @@ def _with_runpod(tmp_path, monkeypatch, modal, kaggle, runpod):
     import tierhopper.routing as routing
 
     monkeypatch.setattr(routing, "IMPLEMENTED", routing.IMPLEMENTED | {"runpod"})
-    th, store = make(tmp_path, modal, kaggle)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
     th.adapter_factory = {"modal": modal, "kaggle": kaggle, "runpod": runpod}.__getitem__
     rp = store.get_provider("runpod")
     store.upsert_provider(rp.model_copy(update={"status": ProviderStatus.ACTIVE, "adapter": "runpod"}))
@@ -272,8 +272,8 @@ def test_system_packages_a_job_asks_for_are_installed_on_every_provider():
     for module in (kaggle_adapter, lightning_adapter, runpod_adapter):
         assert "apt_step(" in inspect.getsource(module), module.__name__
     assert "spec.apt" in inspect.getsource(modal_adapter)
-    script = kaggle_adapter._RUNNER.format(package="", command="'x'", requirements="None", outputs="[]",
-                                           runner_config="'{}'", apt=repr(apt_step(["aria2"])))
+    script = kaggle_adapter._RUNNER.format(package="", package_url="None", command="'x'", requirements="None",
+                                           outputs="[]", runner_config="'{}'", apt=repr(apt_step(["aria2"])))
     compile(script, "run.py", "exec")
     assert script.index("apt-get install") < script.index("COMMAND, shell=True")
 

@@ -96,12 +96,19 @@ def gpu_metrics() -> dict:
         return {}
 
 
-def heartbeat(kind: str, **extra) -> None:
+def heartbeat(kind: str, **extra) -> dict:
+    """Report to the control plane. Returns its answer ({} when there is none)."""
     if not cfg.get("ingest_url"):
-        return
+        return {}
     body = {"attempt_id": cfg.get("attempt_id"), "kind": kind, "progress": read_progress(), **gpu_metrics(), **extra}
-    http("POST", cfg["ingest_url"], json.dumps(body).encode(),
-         {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.get('ingest_token', '')}"}, timeout=30)
+    raw = http("POST", cfg["ingest_url"], json.dumps(body).encode(),
+               {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.get('ingest_token', '')}"},
+               timeout=30)
+    try:
+        answer = json.loads(raw) if raw else {}
+        return answer if isinstance(answer, dict) else {}
+    except (ValueError, TypeError):
+        return {}
 
 
 def restore_checkpoint() -> bool:
@@ -224,7 +231,10 @@ def main() -> int:
     env.pop("TH_RUNNER_CONFIG", None)
 
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=stop_child, args=("preempted",)).start())
-    heartbeat("started", resumed=resumed)
+    if heartbeat("started", resumed=resumed).get("stop"):
+        # This run was withdrawn while it waited for a machine (the job moved on): do nothing.
+        say("this run was withdrawn before it started; nothing to do")
+        return 0
     started = time.time()
     try:
         server = start_server(env)

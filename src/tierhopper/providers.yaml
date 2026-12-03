@@ -4,6 +4,8 @@
 # lives in the state store.
 #
 # max_concurrent = simultaneous attempts we allow (conservative for free tiers).
+# limits = what the provider takes, as VERIFIED facts (see models.Limits). Routing uses only these numbers.
+#   Raise one only after a real run of that size passed, and say when in the comment.
 # vram_gb is per GPU. usd_per_hour = on-demand market price, used for credit estimates and savings.
 
 providers:
@@ -34,6 +36,12 @@ providers:
       - {type: H100, vram_gb: 80, usd_per_hour: 3.95}
     max_session_hours: 24
     max_concurrent: 8
+    limits:
+      package_inline_mb: 20       # 25 MB arrived intact as a function argument (2026-12-03); 200 MB crashed
+      package_fetch_mb: 200       # a 195 MB folder was downloaded and ran on a T4 (2026-12-03)
+      custom_image: true          # public PyTorch image ran on a T4 (2026-11-26)
+      start_minutes: 5            # normally seconds; longer means its queue
+      start_give_up_minutes: 60
     spend_cap_usd: 0
     validation_test: gpu-smoke-30s
 
@@ -59,6 +67,12 @@ providers:
       - {type: T4x2, vram_gb: 16, count: 2, usd_per_hour: 1.18}
     max_session_hours: 12
     max_concurrent: 1
+    limits:
+      package_inline_mb: 0.9      # the folder is embedded in the script Kaggle runs
+      package_fetch_mb: 200       # a 195 MB folder was downloaded and ran on 2x T4 in 51 s (2026-12-03)
+      custom_image: false         # Kaggle has no such option
+      start_minutes: 30           # minutes in its queue are normal
+      start_give_up_minutes: 120  # a run sat queued for 10 hours on 2026-12-03 and blocked the account's slot
     spend_cap_usd: 0
     validation_test: gpu-smoke-30s
 
@@ -85,6 +99,12 @@ providers:
       - {type: L40S, vram_gb: 48, usd_per_hour: 2.14}
     max_session_hours: null
     max_concurrent: 2
+    limits:
+      package_inline_mb: 0        # the job always downloads its folder (needs storage)
+      package_fetch_mb: 20        # the size its runs were seen with; bigger is unverified
+      custom_image: false         # the adapter starts its own fixed image
+      start_minutes: 15
+      start_give_up_minutes: 120
     spend_cap_usd: 0
     validation_test: gpu-smoke-30s
 
@@ -104,5 +124,11 @@ providers:
       - {type: A100-80GB, vram_gb: 80, usd_per_hour: 1.64}
     max_session_hours: null
     max_concurrent: 2
+    limits:
+      package_inline_mb: 0        # the job always downloads its folder (needs storage)
+      package_fetch_mb: 20        # the size its runs were seen with; bigger is unverified
+      custom_image: false
+      start_minutes: 15
+      start_give_up_minutes: 60   # a paid machine that does not start is not waited for
     spend_cap_usd: 20
     validation_test: gpu-smoke-30s

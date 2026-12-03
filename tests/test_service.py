@@ -379,7 +379,6 @@ def _queued_on_modal(tmp_path, monkeypatch, kaggle):
     monkeypatch.setattr(ingest, "ingest_secret", lambda: "s3cret-value")
     monkeypatch.setattr(credentials, "get_secret", lambda *a, **k: "https://ingest.example")
     modal = FakeAdapter("modal", [], resets_in_days=9)  # accepted the job, never gives it a machine
-    modal.start_deadline = timedelta(minutes=5)
     modal.cancelled = 0
     modal.cancel = lambda ref: setattr(modal, "cancelled", modal.cancelled + 1)
     th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
@@ -487,8 +486,13 @@ def test_modal_balance_is_the_official_number_and_goes_below_zero_when_the_card_
     november = {"metered_cost": "34.10241326", "billed_cost": "3.35000000",
                 "adjustments": {"credits": "-30.00000000", "free_storage": "-0.54944111", "plan_cost": "0E-8",
                                 "network_egress_allowance": "-0.20297215"}}
-    assert credit_left(november) == -3.35
-    assert credit_left({"metered_cost": "4.5", "adjustments": {"credits": "-30"}}) == 25.5
+    assert credit_left(november, 30.0) == -3.35
+    # A new month: "credits" is what was applied so far, so almost all of the 30 is still there.
+    december = {"metered_cost": "0.17286513", "billed_cost": "0E-8",
+                "adjustments": {"network_egress_allowance": "-0.00083126", "free_storage": "-0.05203386",
+                                "credits": "-0.12000000", "plan_cost": "0E-8"}}
+    assert credit_left(december, 30.0) == 29.88
+    assert credit_left({"metered_cost": "0", "billed_cost": "0", "adjustments": {}}, 30.0) == 30.0
 
 
 def test_starting_tierhopper_again_keeps_what_each_place_knows_about_a_provider(tmp_path):
@@ -526,3 +530,111 @@ def test_the_paid_question_says_why_each_free_gpu_cannot_take_the_job():
     from tierhopper.service import paid_reason
     text = paid_reason(why, "RunPod", 8.22)
     assert "Kaggle: has no GPU with 40 GB+" in text and "RunPod for about $8.22" in text
+
+
+def test_where_a_job_folder_can_go_comes_only_from_each_providers_own_limits(tmp_path):
+    from tierhopper.models import Limits
+    from tierhopper.routing import plan_route
+    from tierhopper.spec import load_spec
+
+    modal = FakeAdapter("modal", [], resets_in_days=9)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
+    th, store = make(tmp_path / "a", modal, kaggle, blobs=FakeBlobs())
+    bare, _ = make(tmp_path / "b", modal, kaggle)
+    spec, _ = load_spec(EXAMPLE)
+    providers = store.list_providers()
+    mb = 2**20
+
+    def takers(size, storage):
+        return [c.provider.id for c in plan_route(spec, providers, {}, package_bytes=size, storage=storage)[0]]
+
+    assert set(takers(500_000, True)) == {"modal", "kaggle"}  # small: anywhere
+    assert set(takers(150 * mb, True)) == {"modal", "kaggle"}  # both were seen fetching a real 195 MB folder
+    assert takers(5 * mb, False) == ["modal"]  # without storage: only inside the request, where it fits
+    assert takers(150 * mb, False) == []  # ...and nobody takes a big one
+    _, rejected = plan_route(spec, providers, {}, package_bytes=5 * mb, storage=False)
+    assert any(r.provider_id == "kaggle" and "up to 0.9 MB" in r.reason for r in rejected)
+
+    # The accepted size is whatever the connected providers take: 200 MB with storage, 20 MB without.
+    assert th._package_limit() == (200 * mb, "Modal") and bare._package_limit() == (20 * mb, "Modal")
+
+    # A new provider that takes 300 MB only needs its numbers: the same logic sends bigger folders to it.
+    new = store.get_provider("kaggle").model_copy(update={
+        "id": "newcloud", "name": "NewCloud", "adapter": "modal",
+        "limits": Limits(package_inline_mb=1, package_fetch_mb=300)})
+    store.upsert_provider(new)
+    providers = store.list_providers()
+    assert takers(250 * mb, True) == ["newcloud"] and th._package_limit() == (300 * mb, "NewCloud")
+
+
+def test_a_job_folder_nobody_can_take_is_refused_with_the_reason(tmp_path, monkeypatch):
+    from tierhopper.adapters import base
+
+    modal = FakeAdapter("modal", [], resets_in_days=9)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
+    th, _ = make(tmp_path, modal, kaggle)  # no storage: the limit is Modal's 20 MB inside the request
+    real = base.pack_workdir
+    monkeypatch.setattr(base, "pack_workdir", lambda root, extra_excludes=None, limit=0: real(root, limit=100))
+    try:
+        th.submit_job(EXAMPLE)
+        raise AssertionError("a folder over every provider's limit must be refused")
+    except AdapterError as e:
+        text = str(e)
+        assert "No connected provider can take a job folder that big" in text
+        assert "20 MB (Modal" in text and "storage is not configured" in text and ".tierhopperignore" in text
+
+
+def test_old_packages_are_cleaned_and_the_plan_knows_how_the_package_travels(tmp_path):
+    from tierhopper.adapters.base import AttemptPlan
+    from tierhopper.models import GpuOffer
+    from tierhopper.spec import JobSpec
+
+    modal = FakeAdapter("modal", [AttemptStatus.SUCCEEDED], resets_in_days=9)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
+    blobs = FakeBlobs()
+    blobs.delete = lambda key: blobs.objects.pop(key, None)
+    th, store = make(tmp_path, modal, kaggle, blobs=blobs)
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    key = store.get_job(job_id).spec["_package"]
+    assert store.get_job(job_id).spec["_package_bytes"] > 0 and key in blobs.objects
+    th.tick()
+    job = store.get_job(job_id)
+    assert job.status.value == "done" and th.prune_packages() == 0  # just finished: kept
+    job.finished_at -= timedelta(days=8)
+    store.update_job(job)
+    assert th.prune_packages() == 1 and key not in blobs.objects
+
+    spec = JobSpec(name="big", entrypoint="python x.py")
+    gpu = GpuOffer(type="T4", vram_gb=16, usd_per_hour=0.5)
+    assert AttemptPlan("a", "j", spec, b"x" * 1000, gpu, inline_limit=900 * 1024).inline()
+    assert not AttemptPlan("a", "j", spec, b"x" * 2_000_000, gpu, package_url="https://s/p",
+                           inline_limit=900 * 1024).inline()
+    try:
+        AttemptPlan("a", "j", spec, b"x" * 2_000_000, gpu, inline_limit=900 * 1024).inline()
+        raise AssertionError("too big for the request and nowhere to fetch it from must be refused")
+    except AdapterError as e:
+        assert "no storage" in str(e)
+
+
+def test_a_run_left_without_a_machine_is_withdrawn_and_a_late_machine_is_told_to_stop(tmp_path, monkeypatch):
+    from tierhopper import ingest
+
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
+    th, store, modal, first = _queued_on_modal(tmp_path, monkeypatch, kaggle)
+    store.upsert_provider(store.get_provider("kaggle").model_copy(update={"status": ProviderStatus.UNAVAILABLE}))
+    kaggle.validate_credentials = lambda: ValidationResult(False, "down")
+    first.started_at -= timedelta(minutes=30)  # past start_minutes, nowhere else to go: keeps its place
+    store.update_attempt(first)
+    th.tick()
+    assert not modal.cancelled and not store.get_attempt(first.id).status.terminal
+    first.started_at -= timedelta(minutes=40)  # past start_give_up_minutes: withdrawn whatever else
+    store.update_attempt(first)
+    th.tick()
+    gone = store.get_attempt(first.id)
+    assert modal.cancelled == 1 and gone.status.terminal and "no GPU" in gone.message
+    live = [a for a in store.attempts.values() if not a.status.terminal]
+    assert len(live) == 1 and live[0].provider_id == "modal"  # a fresh request, not a blocked slot
+    answer = th.handle_heartbeat({"attempt_id": first.id, "kind": "started"},
+                                 ingest.token_for(first.id, "s3cret-value"))
+    assert answer.get("stop") is True  # the machine that shows up late does not run the work again
+

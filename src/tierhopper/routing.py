@@ -47,11 +47,6 @@ def gpu_fits(offer: GpuOffer, spec: JobSpec) -> bool:
     return offer.vram_gb >= spec.gpu.min_vram_gb
 
 
-# Adapters that run a job in the container image named by its `image:` field. Kaggle never will (it has no
-# such option); Lightning and RunPod take registry images and come next.
-RUNS_IMAGES = {"modal"}
-
-
 def plan_route(
     spec: JobSpec,
     providers: list[Provider],
@@ -63,6 +58,8 @@ def plan_route(
     at: datetime | None = None,
     t4_hours: float | None = None,
     committed: dict[str, float] | None = None,
+    package_bytes: int | None = None,
+    storage: bool = False,
 ) -> tuple[list[Candidate], list[Rejection]]:
     """Return eligible candidates, best first, and why the others were rejected.
 
@@ -84,8 +81,13 @@ def plan_route(
         if p.adapter not in IMPLEMENTED:
             rejected.append(Rejection(p.id, "no adapter yet"))
             continue
-        if spec.image and p.adapter not in RUNS_IMAGES:
-            rejected.append(Rejection(p.id, "cannot run the job's own container image yet"))
+        limit = p.limits.package_bytes(storage)
+        if package_bytes and package_bytes > limit:
+            rejected.append(Rejection(p.id, f"takes job folders up to {limit / 2**20:g} MB packed "
+                                            f"(this one is {package_bytes / 2**20:.1f} MB)"))
+            continue
+        if spec.image and not p.limits.custom_image:
+            rejected.append(Rejection(p.id, "cannot run the job's own container image"))
             continue
         if p.kind == ProviderKind.PAID and not allow_paid:
             rejected.append(Rejection(p.id, "paid provider needs your approval"))

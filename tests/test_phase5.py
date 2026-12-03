@@ -1,4 +1,4 @@
-from test_service import EXAMPLE, FakeAdapter, make
+from test_service import EXAMPLE, FakeAdapter, FakeBlobs, make
 
 from tierhopper import ingest
 from tierhopper.models import Attempt, AttemptStatus, EndReason, ProviderStatus, now
@@ -31,7 +31,7 @@ def _paid_setup(tmp_path, monkeypatch):
     modal = FakeAdapter("modal", [], 1, fail_submit=True)
     kaggle = FakeAdapter("kaggle", [], 5, fail_submit=True)
     pod = PodAdapter()
-    th, store = make(tmp_path, modal, kaggle)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
     th.adapter_factory = {"modal": modal, "kaggle": kaggle, "runpod": pod}.__getitem__
     rp = store.get_provider("runpod")
     store.upsert_provider(rp.model_copy(update={"status": ProviderStatus.ACTIVE, "adapter": "runpod"}))

@@ -47,7 +47,7 @@ def test_pause_wins_over_a_hop_in_flight(tmp_path):
 def test_kaggle_script_is_valid_python_without_requirements():
     from tierhopper.adapters.kaggle_adapter import _RUNNER
 
-    script = _RUNNER.format(package="", command=repr("python x.py"), requirements=repr(None),
+    script = _RUNNER.format(package="", package_url="None", command=repr("python x.py"), requirements=repr(None),
                             apt=repr(None), outputs=repr(["results/"]),
                             runner_config=repr("{\"a\": null, \"b\": true}"))
     compile(script, "run.py", "exec")
@@ -130,3 +130,35 @@ def test_actual_gpu_is_recorded_and_fallbacks_are_passed(tmp_path, monkeypatch):
     catalog = store.get_provider("modal").gpu_catalog
     assert match_gpu("Tesla T4", 15360, catalog) == "T4" and match_gpu("NVIDIA L40S", 46068, catalog) == "L40S"
     assert match_gpu("NVIDIA H100 80GB HBM3", 81559, catalog) == "H100" and match_gpu("", None, catalog) is None
+
+
+def test_two_processes_that_see_the_same_waiting_part_start_only_one_machine(tmp_path):
+    from datetime import timedelta
+
+    from test_service import EXAMPLE, FakeAdapter, make
+
+    from tierhopper.models import Attempt, AttemptStatus
+
+    modal = FakeAdapter("modal", [], resets_in_days=9)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
+    th, store = make(tmp_path, modal, kaggle)
+    th.submit_job(EXAMPLE)
+    assert modal.submitted == 1
+    first = next(iter(store.attempts.values()))
+    shard = store.get_shard(first.shard_id)
+    # Another process wrote its claim a moment later, before it could see ours.
+    late = Attempt(shard_id=shard.id, provider_id="modal", gpu_type=first.gpu_type)
+    late.started_at = first.started_at + timedelta(seconds=2)
+    store.create_attempt(late)
+    assert th._won_the_part(shard, late) is False  # it withdraws without starting a machine
+    assert store.get_attempt(late.id).status == AttemptStatus.CANCELLED and modal.submitted == 1
+    assert th._won_the_part(shard, first) is True
+    live = [a for a in store.attempts.values() if not a.status.terminal]
+    assert [a.id for a in live] == [first.id]
+    # A claim left by a process that died is not polled and expires, so the part is not blocked forever.
+    job = store.get_job(shard.job_id)
+    ghost = Attempt(shard_id=shard.id, provider_id="modal", gpu_type=first.gpu_type)
+    ghost.started_at -= timedelta(minutes=30)
+    store.create_attempt(ghost)
+    th._poll_attempt(job, shard, ghost)
+    assert store.get_attempt(ghost.id).status == AttemptStatus.CANCELLED

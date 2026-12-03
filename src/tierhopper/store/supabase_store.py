@@ -12,7 +12,7 @@ from tierhopper.models import Attempt, CreditSnapshot, Event, Job, Project, Prov
 from tierhopper.store.base import NotFound
 
 ACTIVE_ATTEMPT_STATUSES = ["submitted", "queued", "running"]
-PROVIDER_STATIC_FIELDS = {"max_concurrent"}
+PROVIDER_STATIC_FIELDS = {"max_concurrent", "limits"}
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -54,6 +54,7 @@ class SupabaseStore:
         seed = self._static.get(provider.id)
         if seed is not None:
             provider.max_concurrent = seed.max_concurrent
+            provider.limits = seed.limits
         return provider
 
     def upsert_provider(self, provider: Provider) -> Provider:

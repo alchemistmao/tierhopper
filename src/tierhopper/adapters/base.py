@@ -15,7 +15,12 @@ from tierhopper.spec import JobSpec
 # Never shipped to a provider, on top of .gitignore-style defaults.
 DEFAULT_EXCLUDES = {".git", ".venv", "venv", "__pycache__", "node_modules", ".env", "checkpoints", "results",
                     ".tierhopper", ".DS_Store", "kaggle.json", ".modal.toml"}
-MAX_PACKAGE_BYTES = 20 * 2**20
+# A job folder travels in one of two ways:
+#  - inside the request to the provider, up to that provider's `limits.package_inline_mb`;
+#  - or, with storage configured (R2), it is uploaded once and the provider's machine downloads it by a
+#    private, short-lived address, up to its `limits.package_fetch_mb`. A hop needs no second upload.
+# The numbers live in providers.yaml, per provider. This default only sizes the built-in smoke test.
+INLINE_PACKAGE_BYTES = 20 * 2**20
 
 
 class AdapterError(RuntimeError):
@@ -50,6 +55,17 @@ class AttemptPlan:
     gpu: GpuOffer
     runner_config: dict[str, Any] = field(default_factory=dict)
     package_url: str | None = None  # presigned GET of the package in R2 (providers that download it)
+    inline_limit: int = INLINE_PACKAGE_BYTES  # the provider's `limits.package_inline_mb`, in bytes
+
+    def inline(self) -> bool:
+        """True when the package goes inside the request; False when the machine must download it."""
+        if len(self.package) <= self.inline_limit:
+            return True
+        if not self.package_url:
+            raise AdapterError(f"job folder is {len(self.package) / 2**20:.1f} MB packed; this provider takes "
+                               f"{self.inline_limit / 2**20:g} MB inside its request and there is no storage to "
+                               "fetch it from (tierhopper config r2)")
+        return False
     gpu_fallbacks: list[str] = field(default_factory=list)  # slower GPU types to accept if `gpu` has no capacity
 
     @property
@@ -91,7 +107,8 @@ def apt_step(packages: list[str]) -> str | None:
             f"--no-install-recommends {' '.join(packages)} >/dev/null)")
 
 
-def pack_workdir(root: Path, extra_excludes: set[str] | None = None) -> bytes:
+def pack_workdir(root: Path, extra_excludes: set[str] | None = None,
+                 limit: int = INLINE_PACKAGE_BYTES) -> bytes:
     """Tar+gzip the job directory, skipping secrets, VCS and artefact folders."""
     excludes = DEFAULT_EXCLUDES | (extra_excludes or set())
     ignore_file = root / ".tierhopperignore"
@@ -110,15 +127,15 @@ def pack_workdir(root: Path, extra_excludes: set[str] | None = None) -> bytes:
         for child in sorted(root.iterdir()):
             tar.add(child, arcname=child.name, filter=_filter)
     data = buf.getvalue()
-    if len(data) > MAX_PACKAGE_BYTES:
-        raise AdapterError(f"job package is {len(data) // 2**20} MB; limit is {MAX_PACKAGE_BYTES // 2**20} MB "
-                           "(put data in a dataset/R2 or add a .tierhopperignore)")
+    if len(data) > limit:
+        raise AdapterError(f"job package is {len(data) // 2**20} MB; limit is {limit // 2**20} MB "
+                           "(let the script download data and models, or add a .tierhopperignore)")
     return data
 
 
-def build_package(root: Path) -> bytes:
+def build_package(root: Path, limit: int = INLINE_PACKAGE_BYTES) -> bytes:
     """Job package: the job directory plus the TierHopper runner at the top level."""
-    base = pack_workdir(root)
+    base = pack_workdir(root, limit=limit)
     buf = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(base), mode="r:gz") as src, tarfile.open(fileobj=buf, mode="w:gz") as dst:
         for member in src.getmembers():

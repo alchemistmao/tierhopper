@@ -59,19 +59,22 @@ def _entry_as_module():
     return sys.modules[ENTRY_MODULE]._run_job
 
 
-def credit_left(summary: dict[str, Any]) -> float:
+def credit_left(summary: dict[str, Any], monthly_credit: float) -> float:
     """Free credit left according to a Modal billing summary (`modal billing summary --json`).
-    metered_cost is everything used; adjustments are negative numbers: the free credit and free allowances."""
-    adjustments = {k: float(v) for k, v in (summary.get("adjustments") or {}).items()}
-    credit = -adjustments.pop("credits")
-    used = float(summary["metered_cost"]) + sum(v for v in adjustments.values() if v < 0)
-    return round(credit - used, 4)
+
+    `adjustments.credits` is the free credit ALREADY APPLIED this month (a negative number that grows with
+    use and stops at the monthly amount), not the amount granted. What is left is the monthly credit minus
+    what was applied; once it is all applied, `billed_cost` is what went to the card, shown as a negative
+    balance."""
+    applied = -float((summary.get("adjustments") or {}).get("credits") or 0)
+    billed = float(summary.get("billed_cost") or 0)
+    return round(monthly_credit - applied - billed, 4)
 
 
-def official_credit_left() -> float:
+def official_credit_left(monthly_credit: float) -> float:
     proc = subprocess.run([sys.executable, "-m", "modal", "billing", "summary", "--json"], capture_output=True,
                           text=True, timeout=45, check=True)
-    return credit_left(json.loads(proc.stdout[proc.stdout.index("{"):]))
+    return credit_left(json.loads(proc.stdout[proc.stdout.index("{"):]), monthly_credit)
 
 
 HF_CACHE_VOLUME = "tierhopper-hf-cache"
@@ -80,8 +83,6 @@ CUDA_DEVEL_IMAGE = "nvidia/cuda:12.8.1-devel-ubuntu22.04"
 
 class ModalAdapter:
     id = "modal"
-    # Modal normally hands over a GPU in seconds: longer than this means we are in its queue.
-    start_deadline = timedelta(minutes=5)
 
     # ---- credentials -------------------------------------------------------------------------
     def validate_credentials(self) -> ValidationResult:
@@ -109,7 +110,7 @@ class ModalAdapter:
         days = monthrange(now.year, now.month)[1]
         resets = datetime(now.year, now.month, days, tzinfo=UTC) + timedelta(days=1)
         try:
-            return CreditReading(remaining=official_credit_left(), unit=CreditUnit.USD, source=CreditSource.API,
+            return CreditReading(remaining=official_credit_left(total), unit=CreditUnit.USD, source=CreditSource.API,
                                  total=total, resets_at=resets)
         except Exception:  # noqa: BLE001 - no answer (e.g. from inside the cloud scheduler)
             return CreditReading(remaining=max(total - used_usd, 0.0), unit=CreditUnit.USD,
@@ -170,7 +171,10 @@ class ModalAdapter:
         try:
             app.deploy(name=app_name)
             fn = modal.Function.from_name(app_name, "run_job")
-            call = fn.spawn(plan.package, plan.command, json.dumps(plan.runner_config), spec.outputs)
+            if plan.inline():
+                call = fn.spawn(plan.package, plan.command, json.dumps(plan.runner_config), spec.outputs)
+            else:
+                call = fn.spawn(b"", plan.command, json.dumps(plan.runner_config), spec.outputs, plan.package_url)
         except Exception as e:  # noqa: BLE001 - surface any SDK error as an adapter error
             self._stop_app({"app_name": app_name})
             raise AdapterError(redact(f"Modal submit failed: {e}")) from e

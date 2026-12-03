@@ -44,6 +44,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           <h1>{d.name}</h1>
           <span className={`pill s-${d.statusKey} ${d.statusKey === "running" ? "running" : ""}`}>{d.statusLabel}</span>
         </div>
+        {d.line && <p className="muted" style={{ marginTop: 6 }}>{d.line}</p>}
         {msg && <div className="toast">{msg}</div>}
         {d.approval && (
           <div className="card section">
@@ -70,8 +71,8 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
         )}
 
         <div className="tiles">
-          <div className="card tile"><div className="h">Running for</div><b>{d.runningFor}</b></div>
-          <div className="card tile"><div className="h">Time left</div><b>{d.statusKey === "done" ? "—" : `~${d.timeLeft}`}</b></div>
+          <div className="card tile"><div className="h">{d.line ? "Waiting for" : "Running for"}</div><b>{d.runningFor}</b></div>
+          <div className="card tile"><div className="h">Time left</div><b>{d.statusKey === "done" ? "—" : d.line ? "not started" : `~${d.timeLeft}`}</b></div>
           <div className="card tile"><div className="h">Providers used</div><b>{d.providersUsed}</b></div>
           <div className="card tile save"><div className="h">Saved</div><b>{money(d.saved)}</b></div>
         </div>
@@ -84,8 +85,8 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
               <span className="mark" style={{ right: 0 }}>{d.statusKey === "done" ? "finished" : "done ≈"} {clock(d.finishAt)}</span>
               <div className="jbar">
                 {d.journey.map((j, i) => (
-                  <div key={i} className="jseg" style={{ width: `${(j.seconds / total) * 100}%`, background: j.color }} title={`${j.name} · ${duration(j.seconds)}`}>
-                    {j.name} · {duration(j.seconds)}
+                  <div key={i} className={`jseg ${j.waiting ? "waiting" : ""}`} style={{ width: `${(j.seconds / total) * 100}%`, background: j.waiting ? undefined : j.color }} title={`${j.name} · ${j.waiting ? "waited " : ""}${duration(j.seconds)}${j.waiting ? " for a machine" : ""}`}>
+                    {j.name} · {j.waiting ? "waiting " : ""}{duration(j.seconds)}
                   </div>
                 ))}
                 {d.remainingSeconds > 0 && <div className="jrest">≈ {duration(d.remainingSeconds)} to go</div>}

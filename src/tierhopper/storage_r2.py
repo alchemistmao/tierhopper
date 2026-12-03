@@ -72,6 +72,9 @@ class R2:
         except self.s3.exceptions.NoSuchKey:
             return None
 
+    def delete(self, key: str) -> None:
+        self.s3.delete_object(Bucket=self.bucket, Key=key)
+
     def exists(self, key: str) -> bool:
         try:
             self.s3.head_object(Bucket=self.bucket, Key=key)

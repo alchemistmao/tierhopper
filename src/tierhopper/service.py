@@ -74,6 +74,8 @@ SMOKE_SPEC = Path(__file__).resolve().parent / "smoke"
 MODAL_OVERHEAD = 1.10  # CPU/memory billed on top of GPU time
 SESSION_MARGIN = timedelta(minutes=15)  # stop before a provider's session limit to save a checkpoint
 MAX_HOPS = 10
+PACKAGE_KEEP = timedelta(days=7)   # a finished job's code package is removed from storage after this
+CLAIM_TTL = timedelta(minutes=20)  # a provider may take minutes to build an image before the job is submitted
 MAX_ERRORS = 2
 APPROVAL_GPU_HOURS = 12.0  # ask before a job estimated above this many GPU-hours (env override)
 CREDIT_WORDS = ("quota", "credit", "billing", "payment method", "insufficient funds", "spend limit")
@@ -335,12 +337,25 @@ class TierHopper:
     def submit_job(self, spec_path: str, dry_run: bool = False) -> dict[str, Any]:
         spec, root = load_spec(spec_path)
         self.check_if_stale()
+        limit, taker = self._package_limit()
+        try:
+            package = build_package(root, limit=limit)  # too big is told before anything starts
+        except AdapterError as e:
+            if "job package is" not in str(e):
+                raise
+            raise AdapterError(
+                f"{e.args[0].split(';')[0]}. No connected provider can take a job folder that big: the largest "
+                f"accepted is {limit / 2**20:g} MB ({taker or 'no provider connected'}"
+                f"{'' if self.blobs is not None else '; storage is not configured, which keeps the limit low'}). "
+                "Keep only code in the folder and let the script download data and models, or list what to "
+                "leave out in a .tierhopperignore file.") from None
         providers = self.store.list_providers()
         stats = self.stats()
         t4_hours, source = self._t4_hours(spec, stats)
         candidates, rejected = plan_route(spec, providers, self._routing_credits(providers, refresh=True),
                                           stats=stats, busy=self._busy(), t4_hours=t4_hours,
-                                          committed=self._committed())
+                                          committed=self._committed(),
+                                          package_bytes=len(package), storage=self.blobs is not None)
         plan = [{"provider": c.provider.id, "gpu": c.gpu.type, "score": c.score} for c in candidates]
         why_not = {r.provider_id: r.reason for r in rejected}
         items = shard_items(spec, root)
@@ -355,9 +370,10 @@ class TierHopper:
         if dry_run:
             return {"dry_run": True, "needs_approval": reason, **base}
 
-        package = build_package(root)
         project = self.store.get_or_create_project(spec.project)
-        job = Job(project_id=project.id, name=spec.name, spec=spec.model_dump() | {"_root": str(root)},
+        job = Job(project_id=project.id, name=spec.name,
+                  spec=spec.model_dump() | {"_root": str(root),
+                                            "_package_bytes": len(package)},
                   spec_hash=spec.spec_hash(), estimate=estimate)
         self._save_package(job, package)
         self.store.create_job(job)
@@ -378,7 +394,8 @@ class TierHopper:
         else:
             self._fill_parallel(job)
         job = self.store.get_job(job.id)
-        running = [a for s in self.store.list_shards(job.id) for a in self.store.list_attempts(s.id)]
+        running = [a for s in self.store.list_shards(job.id) for a in self.store.list_attempts(s.id)
+                   if a.external_ref]  # machines really started, not withdrawn claims
         return {"job_id": job.id, "status": job.status.value, "needs_approval": reason,
                 "approve_command": f"tierhopper approve {job.id}" if reason else None,
                 "providers": sorted({a.provider_id for a in running}), **base}
@@ -494,6 +511,31 @@ class TierHopper:
             self.blobs.put(key, package)
             job.spec["_package"] = key
 
+    def _package_limit(self) -> tuple[int, str]:
+        """Largest job folder any connected provider takes (bytes), and that provider's name. It comes from the
+        providers' own limits: connecting one that takes more raises it, with no change here."""
+        storage = self.blobs is not None
+        known = [p for p in self.store.list_providers() if p.adapter in IMPLEMENTED]
+        connected = [p for p in known if p.status in (ProviderStatus.ACTIVE, ProviderStatus.UNAVAILABLE)]
+        best = max(connected or known, key=lambda p: p.limits.package_bytes(storage), default=None)
+        return (best.limits.package_bytes(storage), best.name) if best else (0, "")
+
+    def prune_packages(self, keep: timedelta = PACKAGE_KEEP) -> int:
+        """Remove the stored code package of jobs that ended more than `keep` ago: packages can be large and
+        the storage is free only up to a limit. Results and logs are kept. A later rerun packs the folder again."""
+        removed = 0
+        for job in self.store.list_jobs(limit=200):
+            if job.status not in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED) or not job.finished_at \
+                    or now() - job.finished_at < keep or not job.spec.get("_package"):
+                continue
+            if self.blobs is not None and hasattr(self.blobs, "delete"):
+                self.blobs.delete(job.spec["_package"])
+            (self.packages_dir / f"{job.id}.tar.gz").unlink(missing_ok=True)
+            job.spec.pop("_package", None)
+            self.store.update_job(job)
+            removed += 1
+        return removed
+
     def _load_package(self, job: Job) -> bytes:
         local = self.packages_dir / f"{job.id}.tar.gz"
         if local.is_file():
@@ -504,7 +546,7 @@ class TierHopper:
                 return data
         root = Path(job.spec.get("_root", ""))
         if root.is_dir():
-            return build_package(root)
+            return build_package(root, limit=self._package_limit()[0])
         raise AdapterError("job package not found (no local copy and no R2 copy)")
 
     @staticmethod
@@ -564,6 +606,14 @@ class TierHopper:
             return None
         spec = self._spec(job)
         providers = self.store.list_providers()
+        if not any(a.external_ref for a in attempts):
+            # Not started yet: size the job with what is known today, not with the estimate made when it was
+            # sent (history and the speed table may have been corrected while it waited).
+            sized, _ = self._t4_hours(spec, self.stats())
+            if sized is not None and sized != job.estimate.get("t4_hours"):
+                fresh_job = self.store.get_job(job.id)
+                fresh_job.estimate["t4_hours"] = job.estimate["t4_hours"] = sized
+                self.store.update_job(fresh_job)
         # A fresh balance at the moment of choosing: a number from ten minutes ago can already be spent.
         self.refresh_stale_credits(timedelta(minutes=2))
         credits = {p.id: self.store.latest_credit(p.id) for p in providers}
@@ -571,11 +621,12 @@ class TierHopper:
         left = (job.estimate.get("t4_hours") or 0) * (1 - shard.progress) or None  # what is still to do
         candidates, _ = plan_route(spec, providers, credits, exclude=exclude, allow_paid=allow_paid,
                                    stats=self.stats(), busy=self._busy(), t4_hours=left,
-                                   committed=self._committed())
+                                   committed=self._committed(), package_bytes=job.spec.get("_package_bytes"),
+                                   storage=self.blobs is not None)
         package = None
         failures: dict[str, str] = {}
         for a in attempts:
-            if a.end_reason and a.end_reason != EndReason.COMPLETED:
+            if a.end_reason and a.end_reason != EndReason.COMPLETED and a.external_ref:
                 failures[self.store.get_provider(a.provider_id).name] = WHY.get(a.end_reason, "stopped")
         for cand in candidates:
             paid = cand.provider.kind == ProviderKind.PAID
@@ -587,23 +638,34 @@ class TierHopper:
                     continue
             attempt = Attempt(shard_id=shard.id, provider_id=cand.provider.id, gpu_type=cand.gpu.type,
                               progress_start=shard.progress)
+            # Claim the part before starting anything: several TierHopper processes (this computer, the cloud
+            # scheduler, a watch command) may see the same waiting part at the same moment, and only one of
+            # them may start a machine for it.
+            self.store.create_attempt(attempt)
+            if not self._won_the_part(shard, attempt):
+                return None
             try:
                 package = package or self._load_package(job)
                 plan = AttemptPlan(attempt_id=attempt.id, job_id=job.id, spec=spec, package=package, gpu=cand.gpu,
                                    runner_config=self._runner_config(job, shard, attempt, cand.provider, spec),
                                    package_url=self._package_url(job),
+                                   inline_limit=int(cand.provider.limits.package_inline_mb * 2**20),
                                    gpu_fallbacks=[g.type for g in cand.alternatives])
                 attempt.external_ref = self.adapter(cand.provider).submit(plan)
                 if "ingest_url" in plan.runner_config:  # this runner reports in: its silence means something
                     attempt.external_ref = {**attempt.external_ref, "beats": True}
             except AdapterError as e:
+                self._release_claim(attempt)
                 exclude.add(cand.provider.id)
                 failures[cand.provider.name] = "could not start the job"
                 self._event(job, "submit_failed", provider=cand.provider.id, error=str(e)[:500])
                 with contextlib.suppress(Exception):  # a broken login should not wait for the morning check
                     self.check_providers([cand.provider.id], retry_after_s=5)
                 continue
-            self.store.create_attempt(attempt)
+            except Exception:
+                self._release_claim(attempt)  # never leave a claim behind that blocks the part
+                raise
+            self.store.update_attempt(attempt)
             if paid:  # an approval pays for one run: any later paid run (another part, a hop) asks again
                 job.spec["_allow_paid"] = False
             shard.status = JobStatus.RUNNING
@@ -626,18 +688,36 @@ class TierHopper:
         self._event(job, "waiting", tried=sorted(exclude))
         return None
 
+    def _won_the_part(self, shard: Shard, mine: Attempt) -> bool:
+        """True if this process may start the part. Every process that wants it writes its claim first and
+        then looks: the earliest claim wins, the others withdraw without starting a machine."""
+        claims = [a for a in self.store.list_attempts(shard.id) if not a.status.terminal]
+        first = min(claims, key=lambda a: (a.started_at, a.id)) if claims else mine
+        if first.id == mine.id:
+            return True
+        self._release_claim(mine)
+        return False
+
+    def _release_claim(self, attempt: Attempt) -> None:
+        attempt.status, attempt.end_reason, attempt.ended_at = AttemptStatus.CANCELLED, EndReason.CANCELLED, now()
+        attempt.message = "not started: withdrawn"
+        self.store.finish_attempt(attempt)
+
     def _ask_for_paid(self, job: Job, shard: Shard, spec: JobSpec, providers: list[Provider],
                       credits: dict, exclude: set[str], failures: dict[str, str] | None = None) -> bool:
         """No free provider can take the shard: ask to continue on a paid one (never automatic)."""
         if job.status == JobStatus.AWAITING_APPROVAL or (job.estimate.get("approval") or {}).get("denied_at"):
             return False
-        paid, _ = plan_route(spec, providers, credits, exclude=exclude, allow_paid=True, busy=self._busy())
+        paid, _ = plan_route(spec, providers, credits, exclude=exclude, allow_paid=True, busy=self._busy(),
+                             package_bytes=job.spec.get("_package_bytes"), storage=self.blobs is not None)
         paid = [c for c in paid if c.provider.kind == ProviderKind.PAID]
         if not paid:
             return False
         # A free provider that is only busy will free up: wait for it instead of asking to pay.
         free_later, why_not = plan_route(spec, providers, credits, exclude=exclude, allow_paid=False,
-                                         t4_hours=job.estimate.get("t4_hours"), committed=self._committed())
+                                         t4_hours=job.estimate.get("t4_hours"), committed=self._committed(),
+                                         package_bytes=job.spec.get("_package_bytes"),
+                                   storage=self.blobs is not None)
         if free_later:
             return False
         failures = {**self._why_not_free(why_not, providers, credits), **(failures or {})}
@@ -732,7 +812,9 @@ class TierHopper:
         except NotFound:
             return {"ok": False, "error": "unknown attempt"}
         if attempt.status.terminal:
-            return {"ok": True, "ignored": True}
+            # The run was withdrawn or finished elsewhere: a machine that only now reports in must not do the
+            # work a second time.
+            return {"ok": True, "ignored": True, "stop": body.get("kind") == "started"}
         shard = self.store.get_shard(attempt.shard_id)
         job = self.store.get_job(shard.job_id)
         attempt.external_ref = {**attempt.external_ref, "heard": True}  # the runner is alive on a machine
@@ -828,6 +910,8 @@ class TierHopper:
         polled = dispatched = errors = 0
         with contextlib.suppress(Exception):  # housekeeping must never block scheduling
             self.store.prune_telemetry(now() - timedelta(days=14))
+        with contextlib.suppress(Exception):
+            self.prune_packages()
         self.refresh_stale_credits()
         self.check_if_stale()
         with contextlib.suppress(Exception):  # an unavailable provider comes back as soon as it answers
@@ -925,6 +1009,12 @@ class TierHopper:
         return EndReason.ERROR
 
     def _poll_attempt(self, job: Job, shard: Shard, attempt: Attempt, hop: bool = True) -> None:
+        if not attempt.external_ref:  # a claim: the process that wrote it is still starting the machine
+            if now() - attempt.started_at > CLAIM_TTL:  # ...or died doing so: free the part
+                self._release_claim(attempt)
+                shard.status = JobStatus.QUEUED
+                self.store.update_shard(shard)
+            return
         provider = self.store.get_provider(attempt.provider_id)
         adapter = self.adapter(provider)
         # Heartbeats are written by the control plane: pick up what the runner reported since we last looked.
@@ -1031,7 +1121,7 @@ class TierHopper:
             self.store.add_credit_snapshot(CreditSnapshot(provider_id=provider.id, remaining=0, unit=unit,
                                                           source=CreditSource.ESTIMATE,
                                                           expires_at=last.expires_at if last else None))
-        attempts = self.store.list_attempts(shard.id)
+        attempts = [a for a in self.store.list_attempts(shard.id) if a.external_ref]  # machines really started
         errors = sum(1 for a in attempts if a.end_reason == EndReason.ERROR)
         if errors >= MAX_ERRORS or len(attempts) >= MAX_HOPS:
             job.status, job.finished_at = JobStatus.FAILED, now()
@@ -1048,28 +1138,35 @@ class TierHopper:
 
     def _left_waiting(self, job: Job, shard: Shard, attempt: Attempt, provider: Provider,
                       adapter: ProviderAdapter) -> bool:
-        """The provider accepted the job but gave it no machine in time (its queue): move the part to another
-        free GPU that can take it now. With nowhere else to go, it keeps its place in the queue."""
-        limit = getattr(adapter, "start_deadline", None)
-        ref = attempt.external_ref
-        if not limit or not ref.get("beats") or ref.get("heard") or attempt.end_reason \
-                or now() - attempt.started_at < limit:
+        """The provider accepted the run but has given it no machine. Two limits, both from the provider's data:
+        past `start_minutes` the part moves if another free GPU can take it now (else it keeps its place);
+        past `start_give_up_minutes` the run is withdrawn whatever else, so it stops holding the provider's
+        slot, and the part goes back to the queue."""
+        ref, limits = attempt.external_ref, provider.limits
+        if not ref.get("beats") or ref.get("heard") or attempt.end_reason:
+            return False  # no way to know (no heartbeats), or the machine did report in
+        waited = (now() - attempt.started_at).total_seconds() / 60
+        give_up = waited >= limits.start_give_up_minutes
+        if not give_up and (limits.start_minutes is None or waited < limits.start_minutes):
             return False
-        providers = self.store.list_providers()
-        credits = {p.id: self.store.latest_credit(p.id) for p in providers}
         elsewhere = self._excluded(shard) | {provider.id}
-        free, _ = plan_route(self._spec(job), providers, credits, exclude=elsewhere, allow_paid=False,
-                             stats=self.stats(), busy=self._busy(), t4_hours=job.estimate.get("t4_hours"),
-                             committed=self._committed())
-        if not free:
-            return False
+        if not give_up:
+            providers = self.store.list_providers()
+            credits = {p.id: self.store.latest_credit(p.id) for p in providers}
+            free, _ = plan_route(self._spec(job), providers, credits, exclude=elsewhere, allow_paid=False,
+                                 stats=self.stats(), busy=self._busy(), t4_hours=job.estimate.get("t4_hours"),
+                                 committed=self._committed(), package_bytes=job.spec.get("_package_bytes"),
+                                 storage=self.blobs is not None)
+            if not free:
+                return False
         try:
             adapter.cancel(ref)
-        except Exception:  # noqa: BLE001 - could not leave the queue: stay in it, never run the part twice
+        except Exception as e:  # noqa: BLE001 - could not leave the queue: stay in it, never run the part twice
+            if give_up:
+                self._event(job, "stop_failed", attempt=attempt, error=redact(str(e))[:300])
             return False
-        waited = int((now() - attempt.started_at).total_seconds() // 60)
         attempt.status, attempt.end_reason, attempt.ended_at = AttemptStatus.CANCELLED, EndReason.PREEMPTED, now()
-        attempt.message = f"no GPU from {provider.name} after {waited} minutes in its queue"
+        attempt.message = f"no GPU from {provider.name} after {int(waited)} minutes in its queue"
         attempt.gpu_seconds = attempt.cost_usd = attempt.market_cost_usd = 0.0
         if not self.store.finish_attempt(attempt):
             return True  # another process already handled this attempt
@@ -1078,7 +1175,8 @@ class TierHopper:
                     resume_from=shard.checkpoint_key is not None)
         shard.status = JobStatus.QUEUED
         self.store.update_shard(shard)
-        self._dispatch(job, shard, elsewhere)
+        # Giving up does not ban the provider: with nowhere else to go, a fresh request there is the best left.
+        self._dispatch(job, shard, elsewhere) or (give_up and self._dispatch(job, shard, self._excluded(shard)))
         return True
 
     def done_summary(self, job: Job) -> dict[str, Any]:
@@ -1223,6 +1321,8 @@ class TierHopper:
         stops = []
         for shard in self.store.list_shards(job.id):
             for a in self.store.list_attempts(shard.id):
+                if not a.external_ref and a.status.terminal:
+                    continue  # a claim that was withdrawn: no machine ever started
                 stops.append({"shard": shard.idx, "provider": a.provider_id, "gpu": a.gpu_type,
                               "status": a.status.value, "end_reason": a.end_reason.value if a.end_reason else None,
                               "started_at": a.started_at.isoformat(),

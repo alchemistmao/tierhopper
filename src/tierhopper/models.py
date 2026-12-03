@@ -100,6 +100,27 @@ class Requirements(BaseModel):
     notes: str | None = None
 
 
+class Limits(BaseModel):
+    """What a provider can take, as verified facts. Routing reads these and nothing else: a new provider with
+    other numbers needs a registry entry, never a change in the logic."""
+
+    # Largest packed job folder that travels inside the request to the provider (0 = never inside the request).
+    package_inline_mb: float = 20.0
+    # Largest packed job folder its machine downloads from the owner's storage. None = not possible, or not yet
+    # seen working with a real run of that size.
+    package_fetch_mb: float | None = None
+    custom_image: bool = False  # runs the container image a job names in `image:`
+    # A machine normally arrives within `start_minutes`; past it the job moves if another place can take it.
+    start_minutes: float | None = None
+    # Past this without a machine the run is withdrawn and the part goes back to the queue, whatever else.
+    start_give_up_minutes: float = 120.0
+
+    def package_bytes(self, storage: bool) -> int:
+        """Largest job folder this provider takes, given whether the owner has storage configured."""
+        fetch = (self.package_fetch_mb or 0.0) if storage else 0.0
+        return int(max(self.package_inline_mb, fetch) * 2**20)
+
+
 class Provider(BaseModel):
     id: str
     name: str
@@ -114,6 +135,7 @@ class Provider(BaseModel):
     gpu_catalog: list[GpuOffer] = Field(default_factory=list)
     max_session_hours: float | None = None
     max_concurrent: int | None = None  # simultaneous attempts; static, lives in providers.yaml
+    limits: Limits = Field(default_factory=Limits)  # static, lives in providers.yaml
     spend_cap_usd: float = 0.0
     validation_test: str | None = None
     source: str = "seed"

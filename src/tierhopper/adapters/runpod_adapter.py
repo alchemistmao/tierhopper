@@ -66,6 +66,11 @@ class RunPodAdapter:
             balance = self._balance()
         except Exception as e:  # noqa: BLE001
             return ValidationResult(False, redact(f"RunPod auth failed: {e}"))
+        # A valid key is not enough: jobs are started through the pods API, which must answer too.
+        try:
+            _call("GET", f"{REST}/pods")
+        except Exception as e:  # noqa: BLE001
+            return ValidationResult(False, redact(f"RunPod cannot start machines (its pods API did not answer: {e})"))
         return ValidationResult(True, f"RunPod key valid · balance ${balance:.2f}")
 
     def _balance(self) -> float:

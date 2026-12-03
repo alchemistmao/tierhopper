@@ -17,8 +17,10 @@ If the user wants to try TierHopper, run `tierhopper init <folder>` in the shell
 that reports which GPU it got), then follow the flow below with that folder.
 
 ## How to package a job
-1. Put the code in one directory and keep it small: code only (the packed folder must stay under
-   900 KB). The script downloads data and models itself (Hugging Face, URLs).
+1. Put the code in one directory and keep it small: code only. A packed folder under 900 KB can run on
+   every GPU in any install; bigger folders are accepted up to 200 MB (20 MB in the simple install without
+   storage) and take longer to send. The script
+   downloads data and models itself (Hugging Face, URLs).
 2. Add `tierhopper.yaml` next to the code:
 
 ```yaml

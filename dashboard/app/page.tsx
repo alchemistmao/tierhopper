@@ -133,12 +133,17 @@ export default function Home() {
             {data && !data.credits.length && <div className="credit muted">No providers connected yet.</div>}
           </section>
           <section className="card">
-            <div className="h">Savings</div>
+            <div className="h">Savings this month</div>
             <div className="saving-big mono">{money(data?.savedMonth)}</div>
             <small className="muted">this month vs. on-demand GPU prices · {(data?.gpuHoursMonth ?? 0).toFixed(1)} GPU-hours</small>
             <div className="milestones">
               {data?.milestones.map((m) => <div key={m.label} className={`ms ${m.hit ? "hit" : ""}`}>{m.label}</div>)}
             </div>
+          </section>
+          <section className="card">
+            <div className="h">Total savings</div>
+            <div className="saving-big mono">{money(data?.savedTotal)}</div>
+            <small className="muted">since {data?.savedSince || "the first job"} vs. on-demand GPU prices · {(data?.gpuHoursTotal ?? 0).toFixed(1)} GPU-hours</small>
           </section>
         </aside>
       </div>

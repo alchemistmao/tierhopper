@@ -32,7 +32,6 @@ from tierhopper.models import AttemptStatus, CreditSource, CreditUnit, Provider
 from tierhopper.redact import redact
 
 ACCELERATORS = {"T4x2": "NvidiaTeslaT4", "L4": "NvidiaL4X1", "L4x2": "NvidiaL4"}
-MAX_EMBED_BYTES = 900 * 1024
 
 _STATUS = {
     "QUEUED": AttemptStatus.QUEUED,
@@ -50,6 +49,7 @@ import base64, io, json, os, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 
 PACKAGE = "{package}"
+PACKAGE_URL = {package_url}
 COMMAND = {command}
 REQUIREMENTS = {requirements}
 APT = {apt}
@@ -58,8 +58,15 @@ RUNNER_CONFIG = {runner_config}
 
 work = Path("/kaggle/temp/job")
 work.mkdir(parents=True, exist_ok=True)
-with tarfile.open(fileobj=io.BytesIO(base64.b64decode(PACKAGE)), mode="r:gz") as tar:
-    tar.extractall(work, filter="data")
+if PACKAGE_URL:  # a big job folder: fetched from the owner's storage instead of travelling in this script
+    import urllib.request
+    urllib.request.urlretrieve(PACKAGE_URL, "/kaggle/temp/package.tgz")
+    with tarfile.open("/kaggle/temp/package.tgz", mode="r:gz") as tar:
+        tar.extractall(work, filter="data")
+    os.remove("/kaggle/temp/package.tgz")
+else:
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(PACKAGE)), mode="r:gz") as tar:
+        tar.extractall(work, filter="data")
 if APT:  # system tools the job asked for (`apt:` in tierhopper.yaml)
     subprocess.run(APT, shell=True, check=True)
 if REQUIREMENTS:
@@ -129,16 +136,15 @@ class KaggleAdapter:
             raise AdapterError("could not resolve the Kaggle username from the API token")
         spec = plan.spec
         package = plan.package
-        if len(package) > MAX_EMBED_BYTES:
-            raise AdapterError(f"job folder too big for Kaggle ({len(package) // 1024} KB packed, limit 900 KB). "
-                               "Keep only code in it and let the script download data and models.")
+        inline = plan.inline()  # raises when it is too big and there is nowhere to fetch it from
         accelerator = ACCELERATORS.get(plan.gpu.type)
         if accelerator is None:
             raise AdapterError(f"unsupported Kaggle GPU: {plan.gpu.type}")
 
         slug = f"th-{plan.attempt_id[:8]}"
         script = _RUNNER.format(
-            package=base64.b64encode(package).decode(),
+            package=base64.b64encode(package).decode() if inline else "",
+            package_url=repr(None if inline else plan.package_url),
             # repr(): Python literals (json would write `null`/`true`, which are not Python)
             command=repr(plan.command),
             requirements=repr(spec.requirements),
@@ -221,8 +227,10 @@ class KaggleAdapter:
         return [p for p in dest.rglob("*") if p.is_file()]
 
     def cancel(self, ref: dict[str, Any]) -> None:
-        # The public API has no cancel; the kernel stops at its timeout. Recorded as cancelled locally.
-        return None
+        """Withdraw the run by deleting its kernel. Seen working on a run waiting in Kaggle's queue
+        (2026-12-03); for a kernel already running this is best effort, so `can_cancel` stays False."""
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            _api().kernels_delete(ref["kernel"], no_confirm=True)
 
     def max_session(self, provider: Provider) -> timedelta | None:
         return timedelta(hours=provider.max_session_hours) if provider.max_session_hours else None
