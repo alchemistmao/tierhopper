@@ -8,3 +8,4 @@ shard:
   over: data/*.txt
   max_parallel: 3
 outputs: [results/]
+progress: none         # a few seconds of work: nothing to count

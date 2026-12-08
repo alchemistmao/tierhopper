@@ -6,6 +6,7 @@ import contextlib
 import glob
 import json
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from typing import Any, Protocol
 
 from tierhopper import config, credentials, ingest
 from tierhopper.adapters import IMPLEMENTED, AdapterError, ProviderAdapter, get_adapter
-from tierhopper.adapters.base import AttemptPlan, AttemptState, build_package, extract_tar
+from tierhopper.adapters.base import AttemptPlan, AttemptState, build_package, extract_tar, reports_progress
 from tierhopper.models import (
     Attempt,
     AttemptStatus,
@@ -32,12 +33,12 @@ from tierhopper.models import (
     Shard,
     now,
 )
-from tierhopper.progress import parse_counter
+from tierhopper.progress import parse_counter, parse_report, parse_step
 from tierhopper.redact import redact
 from tierhopper.registry import sync_registry
 from tierhopper.routing import COST_MARGIN, Candidate, plan_route, speed_of
-from tierhopper.spec import JobSpec, load_spec
-from tierhopper.stats import ProviderStats, compute_stats, estimate_t4_hours, overrun
+from tierhopper.spec import PROGRESS_MISSING, PROGRESS_NOT_CALLED, JobSpec, SpecError, load_spec
+from tierhopper.stats import ProviderStats, compute_stats, estimate_t4_hours
 from tierhopper.storage_r2 import Keys
 from tierhopper.store.base import NotFound, Store
 
@@ -50,11 +51,13 @@ NO_COMPILER_ENV = {"VLLM_USE_FLASHINFER_SAMPLER": "0"}
 WHY = {EndReason.ERROR: "the job hit an error there", EndReason.CREDIT_EXHAUSTED: "its free credit ran out",
        EndReason.PREEMPTED: "the machine was taken back", EndReason.SESSION_LIMIT: "its time limit was reached",
        EndReason.CANCELLED: "it was stopped"}
+NO_GPU_PREFIX = "no GPU from "  # how the message of a run withdrawn from a provider's queue starts
+NO_GPU_IN_TIME = "gave it no machine in time"
 
 
 def place() -> str:
     """Where this process starts jobs from. Each place has its own copy of the provider logins."""
-    return "cloud" if os.environ.get("MODAL_TASK_ID") else "this computer"
+    return "cloud" if os.environ.get("TIERHOPPER_PLACE") == "cloud" else "this computer"
 
 
 def paid_reason(failures: dict[str, str], provider: str, cost: float) -> str:
@@ -349,6 +352,12 @@ class TierHopper:
                 f"{'' if self.blobs is not None else '; storage is not configured, which keeps the limit low'}). "
                 "Keep only code in the folder and let the script download data and models, or list what to "
                 "leave out in a .tierhopperignore file.") from None
+        # Progress is part of the job's contract, checked before anything starts: either the job reports it,
+        # or it says plainly that it does not. Nobody should have to guess how far a running job is.
+        if spec.progress is None:
+            raise SpecError(PROGRESS_MISSING)
+        if spec.progress != "none" and not reports_progress(package):
+            raise SpecError(PROGRESS_NOT_CALLED % spec.progress.unit)
         providers = self.store.list_providers()
         stats = self.stats()
         t4_hours, source = self._t4_hours(spec, stats)
@@ -401,16 +410,14 @@ class TierHopper:
                 "providers": sorted({a.provider_id for a in running}), **base}
 
     def _t4_hours(self, spec: JobSpec, stats: dict) -> tuple[float | None, str]:
-        """The job's size in T4-equivalent GPU-hours: its own history first, else the declared size times the
-        bad case of how far declared sizes were off."""
+        """The job's size in T4-equivalent GPU-hours: measured from earlier runs of the same job, else exactly
+        what its caller declared. Nothing is added on top: a size that is not measured is not invented."""
         hours = estimate_t4_hours(self.store, spec.spec_hash(), stats)
         if hours is not None:
             return hours, "history"  # the same job ran before: its real size
         if not spec.estimate_hours:
             return None, "unknown"
-        # Only the caller's word: plan for how far such words were off before, so free credit is not overrun.
-        project = self.store.get_or_create_project(spec.project).id if spec.project else None
-        return round(spec.estimate_hours * overrun(self.store, project, stats), 3), "spec"
+        return round(spec.estimate_hours, 3), "spec"
 
     @staticmethod
     def _estimate(best: Candidate | None, stats: dict, t4_hours: float | None, source: str) -> dict[str, Any]:
@@ -428,7 +435,8 @@ class TierHopper:
         limit = float(os.environ.get("TIERHOPPER_APPROVAL_GPU_HOURS", APPROVAL_GPU_HOURS))
         hours = estimate.get("t4_hours")  # job size in T4-equivalent hours: independent of the GPU chosen
         if hours is not None and hours > limit:
-            return f"estimated {hours:g} GPU-hours of work (limit {limit:g})"
+            how = "measured from earlier runs" if estimate.get("source") == "history" else "declared by the job"
+            return f"{hours:g} GPU-hours of work, {how} (above the automatic limit of {limit:g})"
         return None
 
     def _request_approval(self, job: Job, reason: str, paid: dict[str, Any] | None = None) -> None:
@@ -468,7 +476,8 @@ class TierHopper:
             self._event(job, "denied", channel=channel)
         return {"job_id": job.id, "status": job.status.value}
 
-    def pause(self, job_id: str) -> dict[str, Any]:
+    def pause(self, job_id: str, channel: str = "cli", record: bool = True) -> dict[str, Any]:
+        """channel says who asked: cli, mcp (the program that sent the job), dashboard or whatsapp."""
         job = self.store.get_job(job_id)
         if job.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
             return {"job_id": job.id, "status": job.status.value}
@@ -483,27 +492,28 @@ class TierHopper:
                 self.store.update_shard(shard)
         job.status = JobStatus.PAUSED
         self.store.update_job(job)
-        self._event(job, "paused")
+        if record:
+            self._event(job, "paused", channel=channel)
         return {"job_id": job.id, "status": job.status.value}
 
-    def cancel(self, job_id: str) -> dict[str, Any]:
+    def cancel(self, job_id: str, channel: str = "cli") -> dict[str, Any]:
         """Stop a job for good: running attempts are stopped on the provider; saved progress is kept in R2."""
         job = self.store.get_job(job_id)
         if job.status in (JobStatus.DONE, JobStatus.FAILED, JobStatus.CANCELLED):
             return {"job_id": job.id, "status": job.status.value}
-        self.pause(job_id)
+        self.pause(job_id, record=False)
         job = self.store.get_job(job_id)
         job.status, job.finished_at = JobStatus.CANCELLED, now()
         self.store.update_job(job)
-        self._event(job, "cancelled")
+        self._event(job, "cancelled", channel=channel)
         return {"job_id": job.id, "status": job.status.value}
 
-    def resume(self, job_id: str) -> dict[str, Any]:
+    def resume(self, job_id: str, channel: str = "cli") -> dict[str, Any]:
         job = self.store.get_job(job_id)
         if job.status == JobStatus.PAUSED:
             job.status = JobStatus.QUEUED
             self.store.update_job(job)
-            self._event(job, "resumed")
+            self._event(job, "resumed", channel=channel)
             self._fill_parallel(job)
         return {"job_id": job.id, "status": self.store.get_job(job_id).status.value}
 
@@ -596,9 +606,12 @@ class TierHopper:
         # Re-read: a pause/cancel or another scheduler may have acted since the caller loaded the job.
         current = self.store.get_job(job.id)
         if current.status in (JobStatus.PAUSED, JobStatus.CANCELLED, JobStatus.DONE, JobStatus.FAILED,
-                              JobStatus.AWAITING_APPROVAL):
+                              JobStatus.AWAITING_APPROVAL, JobStatus.NEEDS_ATTENTION):
             job.status = current.status
             return None
+        only = current.estimate.get("only")  # a retry after an error goes back to the same provider, no other
+        if only:
+            exclude = (exclude | {p.id for p in self.store.list_providers()}) - {only}
         attempts = self.store.list_attempts(shard.id)
         if any(not a.status.terminal for a in attempts):
             return None  # this part is already running somewhere
@@ -632,7 +645,9 @@ class TierHopper:
         failures: dict[str, str] = {}
         for a in attempts:
             if a.end_reason and a.end_reason != EndReason.COMPLETED and a.external_ref:
-                failures[self.store.get_provider(a.provider_id).name] = WHY.get(a.end_reason, "stopped")
+                # A run withdrawn from a provider's queue never had a machine: say that, not "taken back".
+                failures[self.store.get_provider(a.provider_id).name] = (
+                    NO_GPU_IN_TIME if (a.message or "").startswith(NO_GPU_PREFIX) else WHY.get(a.end_reason, "stopped"))
         for cand in candidates:
             paid = cand.provider.kind == ProviderKind.PAID
             if paid:  # the monthly cap holds at every dispatch, not only when asking
@@ -657,6 +672,9 @@ class TierHopper:
                                    inline_limit=int(cand.provider.limits.package_inline_mb * 2**20),
                                    gpu_fallbacks=[g.type for g in cand.alternatives])
                 attempt.external_ref = self.adapter(cand.provider).submit(plan)
+                started_on = attempt.external_ref.get("gpu")  # the provider refused the first choice
+                if started_on and started_on != attempt.gpu_type and started_on in {g.type for g in cand.alternatives}:
+                    attempt.gpu_type = started_on
                 if "ingest_url" in plan.runner_config:  # this runner reports in: its silence means something
                     attempt.external_ref = {**attempt.external_ref, "beats": True}
             except AdapterError as e:
@@ -677,8 +695,10 @@ class TierHopper:
             self.store.update_shard(shard)
             job.status = JobStatus.RUNNING
             job.started_at = job.started_at or now()
+            if only and not any(s.status == JobStatus.QUEUED for s in self.store.list_shards(job.id)):
+                job.estimate.pop("only", None)  # every part is back where it was: later moves are free again
             self.store.update_job(job)
-            self._event(job, "attempt_started", attempt=attempt, provider=cand.provider.id, gpu=cand.gpu.type,
+            self._event(job, "attempt_started", attempt=attempt, provider=cand.provider.id, gpu=attempt.gpu_type,
                         resume=shard.checkpoint_key is not None)
             return attempt
         if not allow_paid and self._ask_for_paid(job, shard, spec, providers, credits, exclude, failures):
@@ -777,7 +797,9 @@ class TierHopper:
         budget = timedelta(minutes=spec.timeout_minutes)
         if provider.max_session_hours:
             budget = min(budget, timedelta(hours=provider.max_session_hours))
-        deadline = now() + budget - min(SESSION_MARGIN, budget / 4)
+        # The job's time starts when its machine does: the runner counts these seconds from its own start. Time
+        # spent before that (a provider's queue, a slow boot) is not the job's and must not be taken from it.
+        budget -= min(SESSION_MARGIN, budget / 4)
         cfg: dict[str, Any] = {
             "attempt_id": attempt.id,
             "entrypoint": spec.entrypoint,
@@ -785,7 +807,7 @@ class TierHopper:
             "progress_file": spec.progress_file,
             "checkpoint_dir": spec.checkpoint.dir if spec.checkpoint else None,
             "checkpoint_every_s": (spec.checkpoint.every_minutes * 60) if spec.checkpoint else 600,
-            "deadline_ts": deadline.timestamp(),
+            "budget_s": int(budget.total_seconds()),
             "env": {"TH_JOB_ID": job.id, "TH_SHARD_INDEX": str(shard.idx), "TH_SHARD_COUNT": str(shard.total),
                     **({} if spec.cuda_compiler else NO_COMPILER_ENV)},
             "items": shard.items,
@@ -825,8 +847,24 @@ class TierHopper:
         attempt.external_ref = {**attempt.external_ref, "heard": True}  # the runner is alive on a machine
         kind = body.get("kind")
         progress, guessed = body.get("progress"), False
-        counter = parse_counter([str(x) for x in (body.get("lines") or body.get("tail") or [])])
-        if counter:  # "37 of 150 pages", read from the job's own output
+        lines = [str(x) for x in (body.get("lines") or body.get("tail") or [])]
+        declared = (job.spec or {}).get("progress")
+        if isinstance(declared, dict):  # the contract: the job reports the whole job through tierhopper_job
+            sent = body.get("counter") if isinstance(body.get("counter"), dict) else parse_report(lines)
+            counter = None
+            if sent and isinstance(sent.get("done"), int) and isinstance(sent.get("total"), int) \
+                    and sent["total"] >= 1 and 0 <= sent["done"] <= sent["total"]:
+                counter = {"done": sent["done"], "total": sent["total"], "unit": declared.get("unit") or "items"}
+        elif declared is None:  # sent before the contract existed: "page 37 of 150" in free text
+            counter = parse_counter(lines)
+        else:  # `progress: none`
+            counter = None
+        step = parse_step(lines)
+        if step:  # what a library bar shows right now: the current step, never the whole job
+            steps = dict(job.estimate.get("steps") or {})
+            steps[str(shard.idx)] = {**step, "at": now().isoformat()}
+            job.estimate["steps"] = steps
+        if counter:  # "37 of 150 pages", reported by the job itself
             counters = dict(job.estimate.get("counters") or {})
             counters[str(shard.idx)] = counter
             job.estimate["counters"] = counters
@@ -844,6 +882,9 @@ class TierHopper:
                            self.store.get_provider(attempt.provider_id).gpu_catalog)
         if actual and actual != attempt.gpu_type and attempt.gpu_type not in ("T4x2", "L4x2"):
             attempt.gpu_type = actual  # the provider gave a different GPU from our preference list
+        if kind == "started" and isinstance(body.get("env"), dict):
+            # The machine as the runner measured it: kept with the run, and it is what `tierhopper env` shows.
+            attempt.external_ref = {**attempt.external_ref, "env": body["env"]}
         if kind == "started" and attempt.status != AttemptStatus.RUNNING:
             attempt.status = AttemptStatus.RUNNING
             self._event(job, "attempt_running", attempt=attempt, resumed=bool(body.get("resumed")))
@@ -867,11 +908,13 @@ class TierHopper:
         self.store.update_attempt(attempt)
         self.store.update_shard(shard)
         shards = self.store.list_shards(job.id)
-        counters = job.estimate.get("counters")
+        counters, steps = job.estimate.get("counters"), job.estimate.get("steps")
         job = self.store.get_job(job.id)  # fresh: keep any status/approval written meanwhile, change progress only
         job.progress = round(sum(s.progress for s in shards) / max(len(shards), 1), 4)
         if counters:
             job.estimate["counters"] = counters
+        if steps:
+            job.estimate["steps"] = steps
         self.store.update_job(job)
         if kind == "exit" and attempt.end_reason == EndReason.COMPLETED and self._results_saved(job, shard):
             # Tell the user now, not at the next scheduler pass; the scheduler retries if this fails.
@@ -927,7 +970,7 @@ class TierHopper:
                 continue
             try:
                 shards = self.store.list_shards(job.id)
-                if job.status in (JobStatus.PAUSED, JobStatus.CANCELLED):
+                if job.status in (JobStatus.PAUSED, JobStatus.CANCELLED, JobStatus.NEEDS_ATTENTION):
                     # Something started while the job was being paused: stop it (a pod would bill forever).
                     for shard in shards:
                         for attempt in active.get(shard.id, []):
@@ -989,7 +1032,8 @@ class TierHopper:
 
     def _excluded(self, shard: Shard) -> set[str]:
         return {a.provider_id for a in self.store.list_attempts(shard.id)
-                if a.end_reason and HOP_RULES.get(a.end_reason, (False, False))[1]}
+                if a.end_reason and HOP_RULES.get(a.end_reason, (False, False))[1]
+                and not a.external_ref.get("program_error")}  # the provider did its part: see _hold
 
     @staticmethod
     def _classify(state_status: AttemptStatus, message: str | None) -> EndReason:
@@ -997,8 +1041,6 @@ class TierHopper:
             return EndReason.COMPLETED
         if state_status in (AttemptStatus.CANCELLED, AttemptStatus.LOST):
             return EndReason.PREEMPTED  # stopped by the provider (the user's own pause/cancel never gets here)
-        import re
-
         said = re.findall(r"job ended: (\w+)", message or "")  # the runner's last line, also without heartbeats
         if said and said[-1] in EndReason._value2member_map_ and said[-1] != "completed":
             return EndReason(said[-1])
@@ -1080,6 +1122,10 @@ class TierHopper:
             return
 
         # Terminal. A reason reported by the runner (heartbeat) wins over the provider's view.
+        # "error" said by the runner itself means the machine worked and the program on it failed: that is the
+        # job's code or the environment TierHopper built, never the provider. Exact: the runner's own word.
+        program_error = attempt.end_reason == EndReason.ERROR or bool(
+            re.search(r"job ended: error\b", f"{state.message or ''}\n{attempt.message or ''}"))
         reason = attempt.end_reason or self._classify(state.status, state.message)
         if reason == EndReason.COMPLETED and state.status != AttemptStatus.SUCCEEDED:
             reason = self._classify(state.status, state.message)
@@ -1122,6 +1168,9 @@ class TierHopper:
             self.store.add_credit_snapshot(CreditSnapshot(provider_id=provider.id, remaining=0, unit=unit,
                                                           source=CreditSource.ESTIMATE,
                                                           expires_at=last.expires_at if last else None))
+        if reason == EndReason.ERROR and program_error:
+            self._hold(job, shard, attempt, provider)
+            return
         attempts = [a for a in self.store.list_attempts(shard.id) if a.external_ref]  # machines really started
         errors = sum(1 for a in attempts if a.end_reason == EndReason.ERROR)
         if errors >= MAX_ERRORS or len(attempts) >= MAX_HOPS:
@@ -1136,6 +1185,42 @@ class TierHopper:
         shard.status = JobStatus.QUEUED
         self.store.update_shard(shard)
         self._dispatch(job, shard, self._excluded(shard))
+
+    def _hold(self, job: Job, shard: Shard, attempt: Attempt, provider: Provider) -> None:
+        """The program failed on a machine that worked. Another provider would run the same program on the same
+        kind of machine, so the job is not moved: it waits, with what it saved, until the cause is fixed, and
+        `retry` sends it back to this same provider."""
+        attempt.external_ref = {**attempt.external_ref, "program_error": True}
+        self.store.update_attempt(attempt)
+        last = next((ln.strip() for ln in reversed((attempt.message or "").splitlines())
+                     if ln.strip() and not ln.strip().startswith("job ended:")), "")
+        job = self.store.get_job(job.id)
+        if job.status in (JobStatus.PAUSED, JobStatus.CANCELLED, JobStatus.DONE, JobStatus.FAILED):
+            return
+        job.estimate["held"] = {"provider": provider.id, "at": now().isoformat(), "last_line": last[:300],
+                                "saved": shard.checkpoint_key is not None}
+        job.status = JobStatus.NEEDS_ATTENTION
+        self.store.update_job(job)
+        shard.status = JobStatus.QUEUED
+        self.store.update_shard(shard)
+        self._event(job, "held", attempt=attempt, provider=provider.id, last_line=last[:300])
+        if self.notifier:
+            self.notifier.job_held(job, provider.name, last)
+
+    def retry(self, job_id: str, channel: str = "cli") -> dict[str, Any]:
+        """Send a held job again to the provider it was on, from its last save. For after the cause is fixed."""
+        job = self.store.get_job(job_id)
+        held = job.estimate.get("held")
+        if job.status != JobStatus.NEEDS_ATTENTION or not held:
+            return {"job_id": job.id, "status": job.status.value,
+                    "note": "Nothing to send again: this job is not held after an error."}
+        job.estimate.pop("held")
+        job.estimate["only"] = held["provider"]
+        job.status = JobStatus.QUEUED
+        self.store.update_job(job)
+        self._event(job, "retried", channel=channel, provider=held["provider"])
+        self._fill_parallel(job)
+        return {"job_id": job.id, "status": self.store.get_job(job_id).status.value, "provider": held["provider"]}
 
     def _left_waiting(self, job: Job, shard: Shard, attempt: Attempt, provider: Provider,
                       adapter: ProviderAdapter) -> bool:
@@ -1167,7 +1252,7 @@ class TierHopper:
                 self._event(job, "stop_failed", attempt=attempt, error=redact(str(e))[:300])
             return False
         attempt.status, attempt.end_reason, attempt.ended_at = AttemptStatus.CANCELLED, EndReason.PREEMPTED, now()
-        attempt.message = f"no GPU from {provider.name} after {int(waited)} minutes in its queue"
+        attempt.message = f"{NO_GPU_PREFIX}{provider.name} after {int(waited)} minutes in its queue"
         attempt.gpu_seconds = attempt.cost_usd = attempt.market_cost_usd = 0.0
         if not self.store.finish_attempt(attempt):
             return True  # another process already handled this attempt
@@ -1179,6 +1264,18 @@ class TierHopper:
         # Giving up does not ban the provider: with nowhere else to go, a fresh request there is the best left.
         self._dispatch(job, shard, elsewhere) or (give_up and self._dispatch(job, shard, self._excluded(shard)))
         return True
+
+    def environments(self, days: int = 60) -> list[dict[str, Any]]:
+        """The machine each provider last gave a job, as the runner measured it there (never assumed)."""
+        latest: dict[tuple[str, str], Attempt] = {}
+        for a in self.store.list_attempts_since(now() - timedelta(days=days)):
+            if not (a.external_ref or {}).get("env"):
+                continue
+            key = (a.provider_id, a.gpu_type)
+            if key not in latest or a.started_at > latest[key].started_at:
+                latest[key] = a
+        return [{"provider": p, "gpu": g, "measured_at": a.started_at.isoformat(), **a.external_ref["env"]}
+                for (p, g), a in sorted(latest.items())]
 
     def done_summary(self, job: Job) -> dict[str, Any]:
         """What the owner wants to know when a job ends: how long, how much work, where it ran, what it cost."""
@@ -1268,8 +1365,10 @@ class TierHopper:
             if j.name.startswith("smoke-"):
                 continue
             counter = (j.estimate.get("counters") or {}).get("0")
+            step = (j.estimate.get("steps") or {}).get("0") if j.status == JobStatus.RUNNING else None
             rows.append({"job_id": j.id, "name": j.name, "status": j.status.value, "progress": round(j.progress, 4),
                          "count": f"{counter['done']} of {counter['total']} {counter['unit']}" if counter else None,
+                         "current_step": f"{step['label']} {step['done']} of {step['total']}" if step else None,
                          "created_at": j.created_at.isoformat(timespec="minutes"),
                          "finished_at": j.finished_at.isoformat(timespec="minutes") if j.finished_at else None})
         return {"jobs": rows}
@@ -1333,9 +1432,16 @@ class TierHopper:
                               "link": a.external_ref.get("url")})
         shards = self.store.list_shards(job.id)
         events = [{"ts": e.ts.isoformat(), "type": e.type} for e in self.store.list_events(job.id, limit=15)]
+        counted = list((job.estimate.get("counters") or {}).values())  # one per part, same unit
+        counter = (f"{sum(c['done'] for c in counted)} of {sum(c['total'] for c in counted)} {counted[0]['unit']}"
+                   if counted else None)
+        step = (job.estimate.get("steps") or {}).get("0") if job.status == JobStatus.RUNNING else None
         return {"job_id": job.id, "name": job.name, "status": job.status.value, "progress": job.progress,
+                "count": counter,
+                "current_step": f"{step['label']} {step['done']} of {step['total']}" if step else None,
                 "last_checkpoint": max((s.checkpoint_at for s in shards if s.checkpoint_at), default=None),
-                "results": job.results_prefix, "stops": stops, "recent_events": events}
+                "results": job.results_prefix, "stops": stops, "recent_events": events,
+                "held": job.estimate.get("held") if job.status == JobStatus.NEEDS_ATTENTION else None}
 
     # ---- reports -------------------------------------------------------------------------------
     def usage_report(self, period: str = "week") -> dict[str, Any]:
@@ -1385,7 +1491,8 @@ class TierHopper:
         for j in jobs:
             label = {"running": "Running", "done": "Done", "awaiting_approval": "Needs your OK",
                      "queued": "Waiting in line", "paused": "Paused", "failed": "Stopped",
-                     "cancelled": "Cancelled", "needs_attention": "Needs attention"}.get(j.status.value, j.status.value)
+                     "cancelled": "Cancelled",
+                     "needs_attention": "Held after an error"}.get(j.status.value, j.status.value)
             lines.append(f"{j.name}: {label} · {j.progress * 100:.0f}%")
         return "\n".join(lines) or "No jobs yet."
 
@@ -1459,7 +1566,10 @@ class TierHopper:
         args = args or {}
         handlers = {"approve": lambda: self.approve(job_id, channel="dashboard"),
                     "deny": lambda: self.deny(job_id, channel="dashboard"),
-                    "pause": lambda: self.pause(job_id), "resume": lambda: self.resume(job_id),
+                    "pause": lambda: self.pause(job_id, channel="dashboard"),
+                    "resume": lambda: self.resume(job_id, channel="dashboard"),
+                    "cancel": lambda: self.cancel(job_id, channel="dashboard"),
+                    "retry": lambda: self.retry(job_id, channel="dashboard"),
                     "rerun": lambda: self.rerun(job_id, args.get("min_vram_gb"), bool(args.get("cheapest"))),
                     "results": lambda: self.results_link(job_id)}
         if action not in handlers:
@@ -1486,7 +1596,8 @@ class TierHopper:
             return 200, actions.page(title, what or "Tap to confirm.", actions.confirm_form(token, action))
         handlers = {"approve": lambda: self.approve(job_id, channel="whatsapp"),
                     "deny": lambda: self.deny(job_id, channel="whatsapp"),
-                    "pause": lambda: self.pause(job_id), "resume": lambda: self.resume(job_id)}
+                    "pause": lambda: self.pause(job_id, channel="whatsapp"),
+                    "resume": lambda: self.resume(job_id, channel="whatsapp")}
         result = handlers[action]()
         return 200, actions.page(title, f"Done — status is now {result['status']}.")
 

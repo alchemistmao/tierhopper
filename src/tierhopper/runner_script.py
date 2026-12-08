@@ -15,6 +15,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
+import shutil
 import signal
 import subprocess
 import sys
@@ -36,7 +38,9 @@ progress_file = work / cfg["progress_file"] if cfg.get("progress_file") else Non
 log_path = Path(tempfile.gettempdir()) / "tierhopper-job.log"
 tail: deque[str] = deque(maxlen=50)
 fresh: deque[str] = deque(maxlen=120)  # lines not yet sent with a heartbeat
+reported: dict = {}  # the latest "TIERHOPPER_PROGRESS <done> <total>" the job printed
 stop_reason: str | None = None
+BOOT = time.time()  # the machine is up and this runner has started: the job's time counts from here
 child: subprocess.Popen | None = None
 
 
@@ -96,11 +100,71 @@ def gpu_metrics() -> dict:
         return {}
 
 
+# What a job may count on, on every provider and inside any image: the runner checks these on the machine it
+# is on and installs the missing ones before the job starts. gcc/g++ are here because PyTorch compiles models
+# at run time (vLLM stopped with "Failed to find C compiler" on a slim image, 2026-12-08).
+BASELINE_TOOLS = {"git": "git", "curl": "curl", "wget": "wget", "gcc": "gcc", "g++": "g++"}  # command: apt package
+
+
+def ensure_baseline() -> dict:
+    """Install the baseline tools this machine lacks. Returns what was added and what is still missing."""
+    missing = [tool for tool in BASELINE_TOOLS if not shutil.which(tool)]
+    added: list[str] = []
+    if missing and shutil.which("apt-get") and hasattr(os, "geteuid") and os.geteuid() == 0:
+        say(f"this machine lacks {', '.join(missing)}: installing")
+        packages = " ".join(BASELINE_TOOLS[t] for t in missing)
+        subprocess.run("apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+                       f"--no-install-recommends {packages}", shell=True, capture_output=True, timeout=600)
+        added = [t for t in missing if shutil.which(t)]
+        missing = [t for t in missing if t not in added]
+    if missing:
+        say(f"WARNING: {', '.join(missing)} not on this machine and could not be installed")
+    return {"added": added, "missing": missing}
+
+
+def environment() -> dict:
+    """The machine as it is, measured here (nothing assumed): sent once, when the run starts."""
+    def version(package: str) -> str | None:
+        try:
+            from importlib.metadata import version as installed
+            return installed(package)
+        except Exception:  # noqa: BLE001 - not installed
+            return None
+
+    def first_line(command: list[str]) -> str | None:
+        try:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=10).stdout.strip()
+            return out.splitlines()[0][:120] if out else None
+        except Exception:  # noqa: BLE001 - tool not there
+            return None
+
+    system = platform.platform()
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("PRETTY_NAME="):
+                system = line.split("=", 1)[1].strip('"')
+    except OSError:
+        pass
+    facts: dict = {"os": system, "python": platform.python_version(), "cpus": os.cpu_count(),
+                   "tools": sorted(t for t in (*BASELINE_TOOLS, "nvcc", "ffmpeg", "apt-get") if shutil.which(t)),
+                   "packages": {p: version(p) for p in ("torch", "vllm", "transformers", "numpy") if version(p)},
+                   "gcc": first_line(["gcc", "--version"]),
+                   "driver": first_line(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"])}
+    try:
+        facts["ram_gb"] = round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
+        facts["disk_free_gb"] = round(shutil.disk_usage(work).free / 2**30, 1)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {k: v for k, v in facts.items() if v not in (None, [], {})}
+
+
 def heartbeat(kind: str, **extra) -> dict:
     """Report to the control plane. Returns its answer ({} when there is none)."""
     if not cfg.get("ingest_url"):
         return {}
     body = {"attempt_id": cfg.get("attempt_id"), "kind": kind, "progress": read_progress(), **gpu_metrics(), **extra}
+    if reported.get("total"):
+        body["counter"] = dict(reported)
     raw = http("POST", cfg["ingest_url"], json.dumps(body).encode(),
                {"Content-Type": "application/json", "Authorization": f"Bearer {cfg.get('ingest_token', '')}"},
                timeout=30)
@@ -210,8 +274,14 @@ def pump(stream, log) -> None:
         sys.stdout.write(line)
         sys.stdout.flush()
         log.write(line)
-        tail.append(line.rstrip("\n"))
-        fresh.append(line.rstrip("\n"))
+        text = line.rstrip("\n")
+        tail.append(text)
+        fresh.append(text)
+        parts = text.split()
+        if len(parts) == 3 and parts[0] == "TIERHOPPER_PROGRESS" and parts[1].isdigit() and parts[2].isdigit():
+            # The job's own report (tierhopper_job): kept apart, so a burst of other output between two
+            # heartbeats cannot push it out of the lines that are sent.
+            reported.update(done=int(parts[1]), total=int(parts[2]))
 
 
 def main() -> int:
@@ -229,9 +299,12 @@ def main() -> int:
         items_file.write_text(json.dumps(items))
         env["TH_SHARD_ITEMS_FILE"] = str(items_file)
     env.pop("TH_RUNNER_CONFIG", None)
+    # `from tierhopper_job import Progress` works from any folder of the job, not only its top one.
+    env["PYTHONPATH"] = os.pathsep.join(x for x in (str(work), env.get("PYTHONPATH")) if x)
 
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=stop_child, args=("preempted",)).start())
-    if heartbeat("started", resumed=resumed).get("stop"):
+    baseline = ensure_baseline()
+    if heartbeat("started", resumed=resumed, env={**environment(), "baseline": baseline}).get("stop"):
         # This run was withdrawn while it waited for a machine (the job moved on): do nothing.
         say("this run was withdrawn before it started; nothing to do")
         return 0
@@ -247,7 +320,7 @@ def main() -> int:
                                  stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
         reader = threading.Thread(target=pump, args=(child.stdout, log), daemon=True)
         reader.start()
-        deadline = cfg.get("deadline_ts")
+        deadline = BOOT + cfg["budget_s"] if cfg.get("budget_s") else None
         every_ckpt = int(cfg.get("checkpoint_every_s", 600))
         every_beat = int(cfg.get("heartbeat_every_s", 20))  # short jobs show progress too
         next_ckpt, next_beat = time.time() + every_ckpt, time.time() + every_beat

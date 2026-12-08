@@ -1,0 +1,14 @@
+# Only what control.Dockerfile copies is uploaded for the cloud service.
+dashboard/
+tests/
+examples/*
+!examples/hello-gpu
+docs/
+dist/
+supabase/
+skill/
+_to_delete/
+.venv/
+.claude/
+*.md
+!README.md

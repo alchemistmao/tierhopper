@@ -86,16 +86,7 @@ class ModalAdapter:
 
     # ---- credentials -------------------------------------------------------------------------
     def validate_credentials(self) -> ValidationResult:
-        import os
 
-        if os.environ.get("MODAL_TASK_ID"):  # inside Modal (the cloud scheduler): no token file, ask the API
-            try:
-                import modal
-
-                modal.Volume.objects.create(HF_CACHE_VOLUME, allow_existing=True)
-            except Exception as e:  # noqa: BLE001
-                return ValidationResult(False, redact(f"Modal API refused the scheduler: {e}"))
-            return ValidationResult(True, "Modal API reachable from the scheduler")
         proc = subprocess.run([sys.executable, "-m", "modal", "token", "info"], capture_output=True, text=True)
         if proc.returncode != 0:
             return ValidationResult(False, redact(proc.stderr.strip() or "no Modal token; run `modal token new`"))
@@ -152,7 +143,7 @@ class ModalAdapter:
         gpu = gpu[0] if len(gpu) == 1 else gpu
         volumes = {}
         try:  # shared Hugging Face cache, created by `tierhopper control deploy`
-            cache = modal.Volume.from_name(HF_CACHE_VOLUME)
+            cache = modal.Volume.from_name(HF_CACHE_VOLUME, create_if_missing=True)
             cache.hydrate()
             volumes["/root/.cache/huggingface"] = cache
         except Exception:  # noqa: BLE001 - no cache volume yet: download weights each time

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -52,6 +53,27 @@ class ServeConfig(_Strict):
         return v
 
 
+class ProgressConfig(_Strict):
+    """The job reports its progress through `tierhopper_job`; `unit` is the word for what it counts."""
+    unit: str = Field(pattern=r"^[a-z][a-z ]{0,23}$")
+
+
+PROGRESS_MISSING = (
+    "tierhopper.yaml must say how the job reports progress. Add one of:\n"
+    "  progress: {unit: prompts}   # the job reports; `unit` is what it counts (pages, prompts, steps...)\n"
+    "  progress: none              # the job does not report (it is shown only as running)\n"
+    "A job that reports calls `from tierhopper_job import Progress` (TierHopper puts that file in the job):\n"
+    "  bar = Progress(total=<units in the WHOLE job, every stage added up>)\n"
+    "  for chunk in bar.chunks(items, 32): ...   # or bar.add(n) after each piece of work")
+PROGRESS_NOT_CALLED = (
+    "tierhopper.yaml declares `progress: {unit: %s}` but no file of the job reports it. In the script:\n"
+    "  from tierhopper_job import Progress\n"
+    "  bar = Progress(total=<units in the WHOLE job, every stage added up>)\n"
+    "  for chunk in bar.chunks(items, 32): ...   # or bar.add(n) after each piece of work\n"
+    "(a script in another language prints the line `TIERHOPPER_PROGRESS <done> <total>` itself). "
+    "If the job really cannot report, declare `progress: none`.")
+
+
 class JobSpec(_Strict):
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,62}$")
     project: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9._-]{0,62}$")
@@ -65,6 +87,9 @@ class JobSpec(_Strict):
     timeout_minutes: int = Field(default=60, ge=1, le=24 * 60)
     checkpoint: CheckpointConfig | None = None
     progress_file: str | None = None
+    # How the job reports progress: {unit: ...} or "none". Required when a job is sent (None only on jobs
+    # stored before the rule existed).
+    progress: ProgressConfig | Literal["none"] | None = None
     shard: ShardConfig | None = None
     serve: ServeConfig | None = None
     outputs: list[str] = Field(default_factory=list)
@@ -87,7 +112,7 @@ class JobSpec(_Strict):
 
     def spec_hash(self) -> str:
         """Stable hash of the fields that affect runtime (used for history-based estimates)."""
-        relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid"})
+        relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid", "progress"})
         if relevant.get("image") is None:
             relevant.pop("image")  # jobs written before `image:` existed keep their hash, and their history
         raw = json.dumps(relevant, sort_keys=True).encode()

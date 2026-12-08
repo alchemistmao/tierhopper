@@ -43,6 +43,8 @@ class CreditReading:
 
 
 RUNNER_FILE = "_tierhopper_runner.py"
+HELPER_FILE = "tierhopper_job.py"  # progress reporting, importable by the job's own code
+HELPER_SOURCE = Path(__file__).resolve().parents[1] / "job_helper.py"
 RUNNER_SOURCE = Path(__file__).resolve().parents[1] / "runner_script.py"
 
 
@@ -139,9 +141,26 @@ def build_package(root: Path, limit: int = INLINE_PACKAGE_BYTES) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(base), mode="r:gz") as src, tarfile.open(fileobj=buf, mode="w:gz") as dst:
         for member in src.getmembers():
+            if member.name == HELPER_FILE:
+                continue  # a copy kept in the folder for local runs: the current one is shipped instead
             dst.addfile(member, src.extractfile(member) if member.isfile() else None)
         dst.add(RUNNER_SOURCE, arcname=RUNNER_FILE)
+        dst.add(HELPER_SOURCE, arcname=HELPER_FILE)
     return buf.getvalue()
+
+
+def reports_progress(package: bytes) -> bool:
+    """Does any file the job ships use the progress helper, or print the progress line itself? An exact text
+    search over the job's own files (the two files TierHopper adds are not counted)."""
+    words = (b"tierhopper_job", b"TIERHOPPER_PROGRESS")
+    with tarfile.open(fileobj=io.BytesIO(package), mode="r:gz") as tar:
+        for member in tar.getmembers():
+            if not member.isfile() or member.name in (RUNNER_FILE, HELPER_FILE) or member.size > 5 * 2**20:
+                continue
+            data = tar.extractfile(member).read()
+            if any(w in data for w in words):
+                return True
+    return False
 
 
 def read_member(package: bytes, name: str) -> str | None:

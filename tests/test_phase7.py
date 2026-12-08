@@ -104,3 +104,23 @@ def test_push_drops_revoked_subscriptions(tmp_path, monkeypatch):
     monkeypatch.setattr(pywebpush, "webpush", fake_webpush)
     assert push.send_all(store, "Done", "x") == 1
     assert [s["endpoint"] for s in store.push_subscriptions] == ["https://ok"]
+
+
+def test_dashboard_can_stop_a_job_for_good(tmp_path):
+    th, store = make(tmp_path, FakeAdapter("modal", [], 1), FakeAdapter("kaggle", [], 5), blobs=FakeBlobs())
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    out = th.dashboard_action(job_id, "cancel")
+    assert out == {"job_id": job_id, "status": "cancelled"}
+    assert store.get_job(job_id).finished_at is not None
+    assert all(a.status.terminal for sh in store.list_shards(job_id) for a in store.list_attempts(sh.id))
+
+
+def test_a_stop_records_who_asked(tmp_path):
+    th, store = make(tmp_path, FakeAdapter("modal", [], 1), FakeAdapter("kaggle", [], 5), blobs=FakeBlobs())
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    th.pause(job_id, channel="mcp")
+    th.resume(job_id, channel="whatsapp")
+    th.dashboard_action(job_id, "cancel")
+    asked = [(e.type, e.payload.get("channel")) for e in store.list_events(job_id)
+             if e.type in ("paused", "resumed", "cancelled")]
+    assert asked == [("paused", "mcp"), ("resumed", "whatsapp"), ("cancelled", "dashboard")]

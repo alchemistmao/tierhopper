@@ -26,7 +26,7 @@
 | 14 | Open models | Ephemeral vLLM endpoint inside the job |
 | 15 | Weight cache | Provider persistent volume + Hugging Face cache |
 | 16 | Paid provider (RunPod) | Only after explicit WhatsApp/dashboard approval, only when free tiers are exhausted |
-| 17 | Scheduler host | Scheduled function on Modal |
+| 17 | Scheduler host | One always-on service on Railway (`tierhopper control deploy`) |
 | 18 | State | Supabase, region `sa-east-1` |
 | 19 | Ranking | Learned from history (queue time, failure rate, real speed per GPU) |
 | 20 | Publishing | Private now, public later (`github.com/alchemistmao/tierhopper`) |
@@ -61,9 +61,9 @@
           │ Supabase sa-east-1: Postgres + Realtime + Auth    │
           └───────────────────────────────────────────────────┘
                 ▲                           ▲
-                │ service key (Modal Secret)│
+                │ service key (Railway var) │
    ┌────────────┴──────────────────────────────────────────┐
-   │ Modal control plane (CPU only)                        │
+   │ Cloud service on Railway (CPU only)                   │
    │  • scheduler tick (cron, every 5 min)                 │
    │  • discovery (cron, weekly)                           │
    │  • ingest endpoint (heartbeats, logs, metrics)        │
@@ -84,7 +84,7 @@
 | `tierhopper` core library | Python 3.12 | Spec parsing, routing, adapters, state access, R2 presigning, credentials |
 | MCP server | Python, FastMCP, stdio, Mac | Exposes the 7 tools to Claude Code |
 | CLI | Python, Typer, Mac | `tierhopper connect|approve|status|pause|report|mcp` |
-| Control plane | Python on Modal (CPU) | Scheduler tick, discovery, ingest + action endpoints |
+| Control plane | Python service on Railway (CPU) | Scheduler tick, discovery, ingest + action endpoints |
 | Runner | Python, injected into every job | Heartbeats, progress, checkpoint sync, vLLM lifecycle, metrics |
 | Dashboard | Next.js (App Router) + TypeScript on Railway | Human UI, ⌘K, PWA, push |
 | Skill | Markdown in `skill/` | Teaches Claude Code when/how to send a job to TierHopper |
@@ -146,7 +146,7 @@ estimate_hours: 3               # optional hint; history wins when available
 checkpoint:
   dir: checkpoints/             # runner syncs this dir to R2
   every_minutes: 10
-progress_file: .progress        # script writes 0..1 (optional; SDK call also works)
+progress: {unit: pages}         # required: what the job counts, or `none` (docs/job-progress.md)
 shard:                          # optional
   over: data/docs/*.pdf         # or `count: 8`
   max_parallel: 4
@@ -160,7 +160,7 @@ allow_paid: false               # even true still requires approval
 
 Inside the job the runner exposes: `TH_SHARD_INDEX`, `TH_SHARD_COUNT`, `TH_SHARD_ITEMS` (file list),
 `TH_CHECKPOINT_DIR`, `TH_RESUMED=1|0`, `OPENAI_BASE_URL` (when `serve` is set), `HF_HOME` (cache).
-Optional SDK: `from tierhopper_runner import progress, checkpoint`.
+Progress: `from tierhopper_job import Progress` (a file put in every job; see docs/job-progress.md).
 
 ---
 
@@ -190,9 +190,14 @@ Weights live in config. With no history, `speed` falls back to a static GPU tabl
 
 ### 5.3 Hops
 An attempt ends with an `end_reason`: `completed`, `credit_exhausted`, `session_limit`, `preempted`,
-`error`, `cancelled`. For everything except `completed`/`cancelled`, the shard resumes from its last
-R2 checkpoint on the next best provider. Same-error retries are capped at 2 per shard; after that
-the job becomes `needs_attention`. Before a known session limit (e.g. Kaggle), the scheduler forces a
+`error`, `cancelled`. For `credit_exhausted`, `session_limit` and `preempted`, and for an `error` where
+the provider failed to run the job, the shard resumes from its last R2 checkpoint on the next best
+provider (provider errors are capped at 2 per shard, then the job is `failed`).
+
+An `error` reported by the runner itself is different: the machine worked and the program on it failed,
+so the cause is the job's code or the environment TierHopper built, never the provider. The job is not
+moved: it becomes `needs_attention` (held), keeps its checkpoint, and `retry` (CLI `tierhopper retry`,
+MCP `retry_job`, the app's "Send again" button) sends it back to the same provider once the cause is fixed. Before a known session limit (e.g. Kaggle), the scheduler forces a
 checkpoint and hops preemptively.
 
 ### 5.4 Estimates and approvals
@@ -318,7 +323,7 @@ Then: tierhopper connect lightning
 
 ## 10. Notifications and WhatsApp commands
 
-- Outbound: CallMeBot (`phone` + `apikey` in Keychain / Modal Secret). Messages never include
+- Outbound: CallMeBot (`phone` + `apikey` in Keychain / the service's Railway variables). Messages never include
   secrets, tokens, full logs or presigned URLs.
 - Commands (CallMeBot cannot receive messages): each message carries short **signed action links**
   to the Modal action endpoint: `status`, `pause`, `approve`, `report`.
@@ -347,7 +352,7 @@ Then: tierhopper connect lightning
 1. No automated account creation, no CAPTCHA bypass, no phone-verification automation, one account
    per provider, created by you, respecting each provider's terms.
 2. Credentials only in macOS Keychain (via `keyring`) or in `.env` outside git; in the cloud, only as
-   Modal Secrets / Railway variables. Provider CLIs keep their own official files
+   Railway variables. Provider CLIs keep their own official files
    (`~/.modal.toml`, `~/.kaggle/kaggle.json`) outside the repo.
 3. A redaction filter runs on every log line, event payload and notification (key/token patterns +
    known secret values).
@@ -445,7 +450,7 @@ tierhopper/
 │   ├── store/ (supabase.py, memory.py)
 │   ├── adapters/ (base.py, modal.py, kaggle.py, lightning.py, runpod.py)
 │   ├── mcp_server.py  cli.py  storage_r2.py  notify/ (callmebot.py, webpush.py)
-│   └── control_plane/ (modal_app.py, scheduler.py, discovery.py, ingest.py, actions.py)
+│   └── control_plane/ (web.py endpoints, server.py scheduler, railway.py deploy)
 ├── runner/tierhopper_runner/
 ├── skill/SKILL.md
 ├── supabase/migrations/

@@ -8,7 +8,7 @@ export const STATUS: Record<string, { key: StatusKey; label: string }> = {
   awaiting_approval: { key: "need", label: "Needs your OK" },
   queued: { key: "wait", label: "Waiting in line" },
   paused: { key: "paused", label: "Paused" },
-  needs_attention: { key: "need", label: "Needs your OK" },
+  needs_attention: { key: "need", label: "Held after an error" },
   failed: { key: "stopped", label: "Stopped" },
   cancelled: { key: "stopped", label: "Cancelled" },
 };
@@ -17,6 +17,7 @@ export const WHY: Record<string, string> = {
   credit_exhausted: "the free credit ran out",
   session_limit: "it reached the session time limit",
   preempted: "the machine was taken back",
+  no_gpu_in_time: "it gave no machine in time",
   error: "it hit an error",
   cancelled: "you paused it",
   completed: "finished here",

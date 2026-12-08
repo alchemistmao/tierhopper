@@ -2040,6 +2040,11 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+control = [
+    { name = "fastapi" },
+    { name = "python-multipart" },
+    { name = "uvicorn" },
+]
 full = [
     { name = "anthropic" },
     { name = "boto3" },
@@ -2052,32 +2057,35 @@ full = [
 dev = [
     { name = "pytest" },
     { name = "ruff" },
-    { name = "tierhopper", extra = ["full"] },
+    { name = "tierhopper", extra = ["control", "full"] },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "anthropic", marker = "extra == 'full'", specifier = ">=1.11.0" },
     { name = "boto3", marker = "extra == 'full'", specifier = ">=1.43.105" },
+    { name = "fastapi", marker = "extra == 'control'", specifier = ">=0.115" },
     { name = "fastmcp", specifier = ">=4.0.10" },
     { name = "kaggle", specifier = ">=2.2.4" },
     { name = "keyring", specifier = ">=25.0" },
     { name = "lightning-sdk", marker = "extra == 'full'", specifier = ">=2026.9.18.post1" },
     { name = "modal", specifier = ">=1.6.0" },
     { name = "pydantic", specifier = ">=2.8" },
+    { name = "python-multipart", marker = "extra == 'control'", specifier = ">=0.0.9" },
     { name = "pywebpush", marker = "extra == 'full'", specifier = ">=2.5.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "six", specifier = ">=1.16" },
     { name = "supabase", marker = "extra == 'full'", specifier = ">=2.31.0" },
     { name = "typer", specifier = ">=0.12" },
+    { name = "uvicorn", marker = "extra == 'control'", specifier = ">=0.30" },
 ]
-provides-extras = ["full"]
+provides-extras = ["full", "control"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.6" },
-    { name = "tierhopper", extras = ["full"] },
+    { name = "tierhopper", extras = ["full", "control"] },
 ]
 
 [[package]]

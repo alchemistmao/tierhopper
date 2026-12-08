@@ -152,6 +152,9 @@ main { max-width: 1240px; margin: 0 auto; padding: 28px 24px 60px; }
 .btn.primary { background: var(--need); color: #1a1206; border-color: transparent; }
 .btn.brand { background: var(--brand); color: #031318; border-color: transparent; }
 [data-theme="light"] .btn.brand { color: #fff; }
+.btn.danger { color: var(--stop, #f0766b); border-color: color-mix(in srgb, var(--stop, #f0766b) 45%, transparent); }
+.btn.danger.solid { background: var(--stop, #f0766b); color: #1a0806; border-color: transparent; }
+.stop-ask { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted, inherit); }
 
 .side { display: flex; flex-direction: column; gap: 20px; }
 .side .card { padding: 18px 20px; }

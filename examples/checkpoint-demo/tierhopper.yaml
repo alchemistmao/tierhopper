@@ -10,5 +10,5 @@ timeout_minutes: 3
 checkpoint:
   dir: checkpoints/
   every_minutes: 1
-progress_file: .progress
+progress: {unit: steps}   # count.py reports with tierhopper_job: "12 of 40 steps"
 outputs: [results/]

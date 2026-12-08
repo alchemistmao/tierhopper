@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Shell, type PaletteItem } from "@/components/Shell";
 import { play } from "@/components/sound";
 import { jobAction, usePoll } from "@/components/usePoll";
+import { StopButton } from "@/components/StopButton";
 import { ago, money } from "@/lib/labels";
 import type { Overview } from "@/lib/data";
 
@@ -102,19 +103,22 @@ export default function Home() {
               <div className="name">
                 {p.project && p.project !== "default" ? `${p.project} · ` : ""}{p.name}
                 <small>{p.line}</small>
-                {p.approval && (
+                {(p.approval || ["running", "wait", "need", "paused"].includes(p.statusKey)) && (
                   <div className="need-actions">
-                    <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "approve")}>Approve</button>
-                    <button className="btn" disabled={!!busy} onClick={() => act(p.id, "deny")}>{p.approval.paid ? "Wait for free credit" : "Cancel"}</button>
+                    {p.approval && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "approve")}>Approve</button>}
+                    {p.held && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "retry")}>Send again to {p.held.provider}</button>}
+                    {p.approval?.paid && <button className="btn" disabled={!!busy} onClick={() => act(p.id, "deny")}>Wait for free credit</button>}
+                    <StopButton disabled={!!busy} onStop={() => act(p.id, "cancel")} />
                   </div>
                 )}
               </div>
-              <div className="bar" title={p.silent ? "Active. This job does not print its progress." : undefined}>{p.silent
+              <div className="bar" title={p.silent ? `Active. ${p.step ?? "This job does not report its progress."}` : undefined}>{p.silent
                 ? <div className={`fill active s-${p.statusKey}`} />
                 : <div className={`fill ${p.statusKey === "running" ? "shine" : ""} s-${p.statusKey}`} style={{ width: `${Math.round(p.progress * 100)}%`, background: "var(--c)" }} />}</div>
               <div><span className={`pill s-${p.statusKey} ${p.statusKey === "running" ? "running" : ""}`}>{p.statusLabel}</span></div>
               <div className="eta">
                 {p.count && <span className="count">{p.count}</span>}
+                {!p.count && p.step && <span className="count" title="The step the job is on now. Not the progress of the whole job.">{p.step}</span>}
                 {p.eta && <span className="left">{p.eta}</span>}
                 <span className="dates" title="Started → finished, in your local time">{runDates(p.startedAt, p.finishedAt)}</span>
               </div>

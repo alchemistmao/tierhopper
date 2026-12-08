@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
@@ -18,12 +19,12 @@ app = typer.Typer(no_args_is_help=True, add_completion=False, pretty_exceptions_
                        "New here? Run: tierhopper setup")
 spec_app = typer.Typer(no_args_is_help=True, help="Job spec utilities.")
 config_app = typer.Typer(no_args_is_help=True, help="Configure TierHopper services.")
-control_app = typer.Typer(no_args_is_help=True, help="Cloud control plane (scheduler + heartbeats) on Modal.")
+control_app = typer.Typer(no_args_is_help=True, help="Cloud service (scheduler + heartbeats), hosted on Railway.")
 app.add_typer(spec_app, name="spec")
 app.add_typer(config_app, name="config")
 app.add_typer(control_app, name="control")
 
-# Keychain entries copied into the Modal Secret, as TIERHOPPER_<PROVIDER>_<FIELD>.
+# Keychain entries copied into the cloud service's variables, as TIERHOPPER_<PROVIDER>_<FIELD>.
 CONTROL_SECRETS = [("supabase", "url"), ("supabase", "secret_key"), ("dashboard", "allowed_email"),
                    ("r2", "account_id"), ("r2", "access_key_id"),
                    ("r2", "secret_access_key"), ("r2", "bucket"), ("kaggle", "api_token"),
@@ -317,21 +318,21 @@ def _connect(th, provider_id: str) -> None:
 
 
 def _push_to_cloud(provider_id: str) -> None:
-    """Full mode: copy this provider's fresh login into the control plane's Modal Secret right away."""
+    """Full mode: copy this provider's fresh login to the cloud service right away (it restarts with it)."""
     if not credentials.get_secret("control", "ingest_url"):
-        return  # local mode, or the control plane was never deployed
+        return  # local mode, or the cloud service was never deployed
     values = {f"TIERHOPPER_{p}_{f}".upper(): v for p, f in CONTROL_SECRETS
               if p == provider_id and (v := credentials.get_secret(p, f))}
+    if provider_id == "modal":
+        values = {k: v for k, v in _cloud_values().items() if k.startswith("MODAL_")}
     if not values:
         return
     try:
-        import modal
+        from tierhopper.control_plane import railway
 
-        from tierhopper.control_plane import modal_app
-
-        modal.Secret.from_name(modal_app.SECRET_NAME).update(values)
+        railway.set_variables(values, railway.SERVICE, _checkout(), redeploy=True)
         _ok("cloud scheduler updated with the new login")
-    except Exception as e:  # noqa: BLE001
+    except (Exception, SystemExit) as e:  # noqa: BLE001
         typer.echo(f"  ! could not update the cloud scheduler ({type(e).__name__}); run: tierhopper control deploy")
 
 
@@ -581,14 +582,35 @@ def _show_results(got: dict) -> None:
         typer.echo(f"    … and {len(files) - 12} more")
 
 
+def _cloud_values() -> dict[str, str]:
+    """Everything the cloud service needs, read from this computer: TierHopper's own secrets, each connected
+    provider's login, and the Modal login (kept by Modal's own tool, outside the Keychain)."""
+    out = {f"TIERHOPPER_{provider}_{field}".upper(): value for provider, field in CONTROL_SECRETS
+           if (value := credentials.get_secret(provider, field))}
+    with contextlib.suppress(Exception):  # no Modal login here: the cloud then marks Modal as not answering
+        from modal.config import config as modal_config
+
+        for name in ("token_id", "token_secret"):
+            if modal_config.get(name):
+                out[f"MODAL_{name.upper()}"] = modal_config.get(name)
+    return out
+
+
+def _checkout() -> Path:
+    from tierhopper.control_plane import railway
+
+    for folder in (Path.cwd(), Path(__file__).resolve().parents[2]):
+        if (folder / railway.DOCKERFILE).is_file():
+            return folder
+    _fail(f"run this from a TierHopper checkout (the folder that contains {railway.DOCKERFILE})")
+
+
 @control_app.command("deploy")
 def control_deploy() -> None:
-    """Create/update the Modal Secret from the Keychain and deploy the control plane."""
+    """Put the cloud service (scheduler + endpoints) on Railway, with its credentials from this computer."""
     _need("supabase", "The cloud control plane")
-    import modal
-
     from tierhopper import actions, ingest, push
-    from tierhopper.control_plane import modal_app
+    from tierhopper.control_plane import railway
 
     ingest.ensure_ingest_secret()
     actions.ensure_secret()
@@ -597,34 +619,29 @@ def control_deploy() -> None:
         import secrets as _secrets
 
         credentials.set_secret("control", "dashboard_secret", _secrets.token_hex(32))
-
-    def env() -> dict[str, str]:
-        out = {}
-        for provider, field in CONTROL_SECRETS:
-            value = credentials.get_secret(provider, field)
-            if value:
-                out[f"TIERHOPPER_{provider}_{field}".upper()] = value
-        return out
-
-    values = env()
-    missing = [k for k in ("TIERHOPPER_SUPABASE_SECRET_KEY", "TIERHOPPER_R2_SECRET_ACCESS_KEY") if k not in values]
-    if missing:
-        _fail(f"missing credentials: {', '.join(missing)}")
-    modal.Secret.objects.create(modal_app.SECRET_NAME, values, allow_existing=True)
-    modal.Secret.from_name(modal_app.SECRET_NAME).update(values)
-    _ok(f"Modal Secret '{modal_app.SECRET_NAME}' updated ({len(values)} values)")
-
-    from tierhopper.adapters.modal_adapter import HF_CACHE_VOLUME
-
-    modal.Volume.objects.create(HF_CACHE_VOLUME, allow_existing=True)
-    modal_app.app.deploy(name=modal_app.APP_NAME)
-    base = modal.Function.from_name(modal_app.APP_NAME, "web").get_web_url().rstrip("/")
-    urls = {"ingest_url": f"{base}/ingest", "action_url": f"{base}/action"}
-    for field, value in urls.items():
-        credentials.set_secret("control", field, value)
-    modal.Secret.from_name(modal_app.SECRET_NAME).update(
-        {f"TIERHOPPER_CONTROL_{k.upper()}": v for k, v in urls.items()})
-    _ok(f"control plane deployed · scheduler every 5 min · {base}")
+    here = _checkout()
+    try:
+        if railway.ensure_service(here):
+            _ok(f"Railway service '{railway.SERVICE}' created")
+        base = railway.public_url(here)
+        for name, value in (("ingest_url", f"{base}/ingest"), ("action_url", f"{base}/action")):
+            credentials.set_secret("control", name, value)
+        values = _cloud_values()
+        missing = [k for k in ("TIERHOPPER_SUPABASE_SECRET_KEY", "TIERHOPPER_R2_SECRET_ACCESS_KEY") if k not in values]
+        if missing:
+            _fail(f"missing credentials: {', '.join(missing)}")
+        values["RAILWAY_DOCKERFILE_PATH"] = railway.DOCKERFILE
+        railway.set_variables(values, railway.SERVICE, here)
+        _ok(f"service variables updated ({len(values)} values)")
+        railway.upload(here)
+        health = railway.wait_until_up(base)
+        # The dashboard is told where the service is only when that changed: setting it restarts the dashboard.
+        if railway.DASHBOARD in railway.service_names(here) \
+                and railway.variable("CONTROL_API_URL", railway.DASHBOARD, here) != base:
+            railway.set_variables({"CONTROL_API_URL": base}, railway.DASHBOARD, here, redeploy=True)
+    except railway.DeployError as e:
+        _fail(str(e))
+    _ok(f"cloud service deployed · scheduler every 5 min · {base} · first pass {health['scheduler']['tick']['at']}")
 
 
 @app.command("dashboard-env")
@@ -754,6 +771,12 @@ def resume(job_id: str) -> None:
 
 
 @app.command()
+def retry(job_id: str) -> None:
+    """Send a job held after an error again to the same provider, from its last save (after the fix)."""
+    _print(_service().retry(job_id))
+
+
+@app.command()
 def jobs(status: str = typer.Option(None, help="Filter by status"), limit: int = typer.Option(20)) -> None:
     """List recent jobs with their ids."""
     for j in _service().list_jobs(status=status, limit=limit)["jobs"]:
@@ -787,6 +810,44 @@ def check(as_json: bool = JSON) -> None:
 
 
 @app.command()
+def helper(folder: str = typer.Argument(".", help="The job folder")) -> None:
+    """Copy tierhopper_job.py (progress reporting) into a job folder, to run the script on this computer too.
+    On TierHopper the file is always put in the job, in its current version."""
+    import shutil
+
+    from tierhopper.adapters.base import HELPER_FILE, HELPER_SOURCE
+
+    target = Path(folder).expanduser().resolve()
+    if not target.is_dir():
+        _fail(f"not a folder: {target}")
+    shutil.copyfile(HELPER_SOURCE, target / HELPER_FILE)
+    _ok(f"{target / HELPER_FILE}")
+
+
+@app.command()
+def env(as_json: bool = JSON) -> None:
+    """Show the machine each provider gives a job, as measured on its latest runs."""
+    rows = _service().environments()
+    if as_json:
+        return _print(rows)
+    if not rows:
+        typer.echo("Nothing measured yet: the environment is recorded when a job starts on a provider.")
+    for r in rows:
+        packages = ", ".join(f"{k} {v}" for k, v in (r.get("packages") or {}).items()) or "none preinstalled"
+        base = r.get("baseline") or {}
+        typer.echo(f"  {r['provider']} · {r['gpu']} · measured {r['measured_at'][:10]}")
+        typer.echo(f"      {r.get('os', '?')} · Python {r.get('python', '?')} · {r.get('cpus', '?')} CPUs · "
+                   f"{r.get('ram_gb', '?')} GB RAM · {r.get('disk_free_gb', '?')} GB disk free")
+        typer.echo(f"      tools: {', '.join(r.get('tools') or [])}")
+        typer.echo(f"      packages: {packages}")
+        if base.get("added"):
+            typer.echo(f"      installed by TierHopper at start: {', '.join(base['added'])}")
+        if base.get("missing"):
+            typer.echo(f"      MISSING and not installable: {', '.join(base['missing'])}")
+    return None
+
+
+@app.command()
 def credits(as_json: bool = JSON) -> None:
     """Show free credit left per provider."""
     rows = _service().credits_status()
@@ -814,7 +875,8 @@ def mcp() -> None:
 # ---- help layout: everyday commands first, advanced ones grouped apart ---------------------------
 HELP_PANELS = [
     ("Get started", ["setup", "init", "doctor", "install"]),
-    ("Jobs", ["submit", "jobs", "status", "logs", "fetch", "watch", "pause", "resume", "cancel", "approve", "deny"]),
+    ("Jobs", ["submit", "jobs", "status", "logs", "fetch", "watch", "pause", "resume", "retry", "cancel", "approve",
+              "deny"]),
     ("Providers and credit", ["connect", "check", "credits", "report"]),
     ("Full mode (advanced)", ["card", "discover", "dashboard-env", "mcp"]),
 ]

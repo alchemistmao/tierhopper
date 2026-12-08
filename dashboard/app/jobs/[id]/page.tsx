@@ -4,6 +4,7 @@ import { use, useState } from "react";
 import { Replay } from "@/components/Replay";
 import { Shell } from "@/components/Shell";
 import { jobAction, usePoll } from "@/components/usePoll";
+import { StopButton } from "@/components/StopButton";
 import { duration, money } from "@/lib/labels";
 import type { JobDetail } from "@/lib/data";
 
@@ -46,13 +47,26 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
         </div>
         {d.line && <p className="muted" style={{ marginTop: 6 }}>{d.line}</p>}
         {msg && <div className="toast">{msg}</div>}
+        {d.held && (
+          <div className="card section">
+            <div className="h">Held after an error</div>
+            <p style={{ margin: "10px 0 14px" }}>
+              The job&apos;s program ended with an error on {d.held.provider}. It was not moved to another provider,
+              because it would fail there the same way. Once the cause is fixed, send it again from its last save.
+            </p>
+            {d.held.lastLine && <pre className="muted" style={{ margin: "0 0 14px", whiteSpace: "pre-wrap" }}>{d.held.lastLine}</pre>}
+            <div className="actions" style={{ margin: 0 }}>
+              <button className="btn primary" disabled={busy} onClick={() => act("retry")}>Send again to {d.held.provider}</button>
+            </div>
+          </div>
+        )}
         {d.approval && (
           <div className="card section">
             <div className="h">Needs your OK</div>
             <p style={{ margin: "10px 0 14px" }}>{d.approval.reason}</p>
             <div className="actions" style={{ margin: 0 }}>
               <button className="btn primary" disabled={busy} onClick={() => act("approve")}>Approve</button>
-              <button className="btn" disabled={busy} onClick={() => act("deny")}>{d.approval.paid ? "Wait for free credit" : "Cancel"}</button>
+              {d.approval.paid && <button className="btn" disabled={busy} onClick={() => act("deny")}>Wait for free credit</button>}
             </div>
           </div>
         )}
@@ -61,7 +75,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           <section className="card section progress-card">
             <div className="progress-head">
               <b>Active</b>
-              <span className="muted">This job does not print its progress</span>
+              <span className="muted">{d.step ?? "This job does not report its progress"}</span>
             </div>
             <div className="bar" style={{ height: 12 }}><div className={`fill active s-${d.statusKey}`} /></div>
           </section>
@@ -77,6 +91,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
               <div className={`fill ${d.statusKey === "running" ? "shine" : ""} s-${d.statusKey}`} style={{ width: `${Math.round(d.progress * 100)}%`, background: "var(--c)" }} />
             </div>
             {d.pace && <small className="muted">{d.pace} at the current pace</small>}
+            {d.step && <small className="muted" style={{ display: "block" }}>{d.step}</small>}
           </section>
         )}
 
@@ -124,6 +139,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
         <div className="actions">
           {canPause && <button className="btn" disabled={busy} onClick={() => act("pause")}>Pause</button>}
           {d.statusKey === "paused" && <button className="btn" disabled={busy} onClick={() => act("resume")}>Resume</button>}
+          {(canPause || d.statusKey === "paused") && <StopButton disabled={busy} onStop={() => act("cancel")} />}
           <button className="btn brand" disabled={busy} onClick={() => act("results")}>{d.statusKey === "done" ? "Get results" : "Get results so far"}</button>
           <button className="btn" onClick={() => setTech((t) => !t)}>{tech ? "Hide technical details" : "Technical details →"}</button>
         </div>

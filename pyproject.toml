@@ -37,6 +37,12 @@ full = [
     "anthropic>=1.11.0",
     "pywebpush>=2.5.0",
 ]
+# The cloud service (scheduler + HTTPS endpoints), hosted on Railway. Only the service's own image needs it.
+control = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "python-multipart>=0.0.9",
+]
 
 [project.urls]
 Homepage = "https://github.com/alchemistmao/tierhopper"
@@ -49,7 +55,7 @@ tierhopper = "tierhopper.cli:main"
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",
-    "tierhopper[full]",
+    "tierhopper[full,control]",
 ]
 
 [build-system]

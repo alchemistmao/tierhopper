@@ -1,4 +1,4 @@
-"""Web Push to the installed dashboard (PWA). VAPID keys live in the Keychain / Modal Secret."""
+"""Web Push to the installed dashboard (PWA). VAPID keys live in the Keychain / the cloud service's variables."""
 
 from __future__ import annotations
 

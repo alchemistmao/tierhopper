@@ -9,3 +9,4 @@ gpu:
 estimate_hours: 0.05
 timeout_minutes: 15
 outputs: [results/]
+progress: none         # a few seconds of work: nothing to count

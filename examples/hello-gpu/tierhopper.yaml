@@ -8,3 +8,7 @@ gpu:
 estimate_hours: 0.05
 timeout_minutes: 15
 outputs: [results/]
+# Every job says how it reports progress. This one runs for seconds, so it has nothing to count.
+# A real job declares `progress: {unit: pages}` and reports from its code (docs/job-progress.md):
+#   from tierhopper_job import Progress; bar = Progress(total=150); bar.add()
+progress: none

@@ -92,9 +92,8 @@ def test_completes_and_uploads(tmp_path):
 def test_deadline_stops_then_resume_continues(tmp_path):
     Fake.objects.clear()
     Fake.beats.clear()
-    import time
 
-    proc = run(tmp_path, JOB, {"deadline_ts": time.time() + 1})
+    proc = run(tmp_path, JOB, {"budget_s": 1})
     assert proc.returncode == 75, proc.stdout
     assert Fake.beats[-1]["reason"] == "session_limit"
     assert "/results" not in Fake.objects
@@ -147,3 +146,38 @@ def test_ephemeral_server_is_started_and_stopped(tmp_path):
         assert tar.extractfile("results/out.txt").read().decode() == f"http://127.0.0.1:{port}/v1 ok"
     with socket.socket() as s:  # the server is gone
         assert s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def test_the_run_reports_the_machine_it_measured(tmp_path):
+    import platform
+
+    Fake.beats.clear()
+    proc = run(tmp_path, "print('hi')", {"checkpoint_dir": None})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    started = next(b for b in Fake.beats if b["kind"] == "started")
+    env = started["env"]
+    assert env["python"] == platform.python_version() and env["os"] and env["cpus"]
+    assert "git" in env["tools"]  # found on this machine, not assumed
+    assert set(env["baseline"]) == {"added", "missing"}
+
+
+def test_a_job_reports_through_the_helper_from_any_folder(tmp_path):
+    """The script sits in a subfolder, the helper at the top of the job: the import works and the count the
+    job printed reaches the control plane as it is, even with other output after it."""
+    import shutil
+
+    from tierhopper.adapters.base import HELPER_FILE, HELPER_SOURCE
+
+    shutil.copyfile(HELPER_SOURCE, tmp_path / HELPER_FILE)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "work.py").write_text(
+        "from tierhopper_job import Progress\n"
+        "bar = Progress(total=7)\n"
+        "for chunk in bar.chunks(range(4), 2): pass\n"   # stage 1: 4 units
+        "bar.add(3)\n"                                    # stage 2: 3 units
+        "print('\\n'.join('noise %d' % i for i in range(300)))\n")
+    Fake.beats.clear()
+    proc = run(tmp_path, "", {"checkpoint_dir": None, "entrypoint": f"{sys.executable} src/work.py"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "TIERHOPPER_PROGRESS 7 7" in proc.stdout
+    assert [b for b in Fake.beats if b["kind"] == "exit"][-1]["counter"] == {"done": 7, "total": 7}

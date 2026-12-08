@@ -3,7 +3,7 @@
 The job runs a public PyTorch image; its command downloads the job package from R2 through a
 presigned URL, installs requirements and starts the TierHopper runner. Requires R2.
 Credentials: `lightning login` (official, ~/.lightning/credentials.json) on the Mac; the control plane
-gets LIGHTNING_USER_ID / LIGHTNING_API_KEY copied into the Keychain/Modal Secret at connect time.
+gets LIGHTNING_USER_ID / LIGHTNING_API_KEY copied into the Keychain and the cloud service's variables at connect time.
 """
 
 from __future__ import annotations
@@ -30,9 +30,10 @@ from tierhopper.models import AttemptStatus, CreditSource, CreditUnit, Provider
 from tierhopper.redact import redact
 
 IMAGE = "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime"
-# Slim images ship without git/curl; jobs commonly need them to fetch code or weights.
-SYSTEM_TOOLS = ("(command -v git >/dev/null && command -v curl >/dev/null) || "
-                "(apt-get update -qq && apt-get install -y -qq git curl wget >/dev/null)")
+# Slim images ship without git/curl and without a C compiler. Jobs need the first to fetch code or weights and
+# the second whenever PyTorch compiles a model (vLLM failed with "Failed to find C compiler", 2026-12-08).
+SYSTEM_TOOLS = ("(command -v git >/dev/null && command -v curl >/dev/null && command -v gcc >/dev/null) || "
+                "(apt-get update -qq && apt-get install -y -qq git curl wget gcc g++ >/dev/null)")
 MACHINES = {"T4": "T4", "L4": "L4", "L40S": "L40S", "A100-40GB": "A100_40GB", "A100-80GB": "A100_80GB",
             "H100": "H100"}
 _STATUS = {
@@ -48,7 +49,7 @@ _STATUS = {
 
 def _auth() -> None:
     """Prefer the browser login of this machine; where there is none (the cloud scheduler), use the
-    organization's service-account key kept in the Keychain / Modal Secret."""
+    organization's service-account key kept in the Keychain / the cloud service's variables."""
     if logged_in() and not os.environ.get("LIGHTNING_API_KEY"):
         return
     api_key = credentials.get_secret("lightning", "service_key")
@@ -143,8 +144,8 @@ class LightningAdapter:
     def submit(self, plan: AttemptPlan) -> dict[str, Any]:
         if not plan.package_url:
             raise AdapterError("Lightning needs R2 (the job downloads its package by URL)")
-        machine = MACHINES.get(plan.gpu.type)
-        if machine is None:
+        wanted = [g for g in (plan.gpu.type, *plan.gpu_fallbacks) if g in MACHINES]
+        if not wanted:
             raise AdapterError(f"unsupported Lightning GPU: {plan.gpu.type}")
         _auth()
         from lightning_sdk import Job, Machine
@@ -162,12 +163,23 @@ class LightningAdapter:
             steps.append(f"pip install -q -r {shlex.quote(plan.spec.requirements)}")
         steps.append(f"python {RUNNER_FILE}")
         env = {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config)}
-        try:
-            job = Job.run(name=name, machine=getattr(Machine, machine), image=IMAGE, command=" && ".join(steps),
-                          teamspace=_teamspace(), env=env, tags=["tierhopper"])
-        except Exception as e:  # noqa: BLE001
-            raise AdapterError(redact(f"Lightning submit failed: {e}")) from e
-        return {"job": name, "teamspace": _teamspace(), "url": getattr(job, "link", None)}
+        # Lightning refuses (403) a machine the account's plan may not start, while smaller ones are allowed
+        # (seen 2026-12-08: L40S refused, T4 ran minutes later). So a refused machine means "try the next one".
+        refused: list[str] = []
+        for gpu in wanted:
+            try:
+                job = Job.run(name=name, machine=getattr(Machine, MACHINES[gpu]), image=IMAGE,
+                              command=" && ".join(steps), teamspace=_teamspace(), env=env, tags=["tierhopper"])
+            except Exception as e:  # noqa: BLE001
+                said = str(getattr(e, "body", "") or "")[:300]  # Lightning's own words for the refusal
+                error = redact(f"Lightning submit failed: {e}{' · ' + said if said else ''}")
+                if getattr(e, "status", None) == 403 or "response: 403" in str(e):
+                    refused.append(f"{gpu}: {error}")
+                    continue
+                raise AdapterError(error) from e
+            return {"job": name, "teamspace": _teamspace(), "url": getattr(job, "link", None), "gpu": gpu,
+                    "refused": [r[:200] for r in refused]}
+        raise AdapterError("Lightning refused every GPU that fits this job · " + " | ".join(refused))
 
     def _job(self, ref: dict[str, Any]):
         _auth()

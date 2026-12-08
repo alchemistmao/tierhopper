@@ -69,6 +69,13 @@ class WhatsApp:
         return self.send(f"🔴 TierHopper · Stopped\n{job.name} stopped after repeated errors.\n"
                          f"Last line: {last}{extra}")
 
+    def job_held(self, job: Job, provider: str, last_line: str) -> bool:
+        status = actions.link("status", job.id)
+        extra = f"\nDetails: {status}" if status else ""
+        return self.send(f"🟠 TierHopper · Held\n{job.name}: its program ended with an error on {provider}. "
+                         f"Not moved to another provider; what it saved is kept.\n"
+                         f"Last line: {last_line[:200] or 'see job_logs'}{extra}")
+
     def providers_health(self, down: list[dict[str, Any]], back: list[str]) -> bool:
         return self.send(health_text(down, back))
 
@@ -204,6 +211,12 @@ class Notifier:
         names = ", ".join([d["name"] for d in down]) or ", ".join(back)
         title = "Provider not answering" if down else "Provider back"
         self._push_all(title, f"{names}: see the dashboard", "/")
+
+    def job_held(self, job: Job, provider: str, last_line: str) -> None:
+        if self.whatsapp:
+            self.whatsapp.job_held(job, provider, last_line)
+        self._push_all("Held after an error", f"{job.name}: its program ended with an error on {provider}.",
+                       f"/jobs/{job.id}")
 
     def job_failed(self, job: Job, message: str) -> None:
         if self.whatsapp:

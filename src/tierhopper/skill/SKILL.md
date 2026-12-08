@@ -32,6 +32,7 @@ gpu:
   min_vram_gb: 16       # per GPU
 estimate_hours: 1       # size of the job in hours ON A T4; faster GPUs finish proportionally sooner
 timeout_minutes: 120
+progress: {unit: prompts}   # REQUIRED: what the job counts (pages, prompts, steps...), or `progress: none`
 outputs: [results/]     # folders/files brought back
 ```
 
@@ -39,13 +40,34 @@ outputs: [results/]     # folders/files brought back
 4. Long jobs: add `checkpoint: {dir: checkpoints/, every_minutes: 10}` and make the script resume from
    `$TH_CHECKPOINT_DIR` when `$TH_RESUMED` is `1`. Write checkpoint files atomically (write a temp file,
    then rename) — the job can be stopped at any moment. Write progress (0..1) to `$TH_PROGRESS_FILE`.
-5. Progress bar: it exists only if the script prints its progress. Print one line per unit of work, counting
-   the WHOLE job, with a word saying what is counted: `progress 37 of 150`, `page 37 of 150`,
-   `página 37 de 150`, `37 of 150 documents`, `epoch 3 of 10`. TierHopper shows exactly that everywhere the
-   job appears. A job with several stages prints one counter over all of them (not one per stage).
-   A bare `37/150` or a library's own bar (tqdm, vLLM, downloads) is NOT read: nothing is guessed. A job
-   that prints no such line is shown only as active, with no percentage and no time left.
-6. System tools: `git`, `curl` and `wget` are available on every provider; list anything else under `apt:`.
+5. Progress is part of the job's contract; `submit_job` refuses a job that does not follow it.
+   - In the yaml: `progress: {unit: prompts}` (the job reports; `unit` is the plural word for what it
+     counts). `progress: none` only when there is truly nothing to count.
+   - In the code, with the file TierHopper puts in every job (`tierhopper_job.py`, no dependencies):
+     ```python
+     from tierhopper_job import Progress
+     bar = Progress(total=len(questions) + len(documents))  # the WHOLE job: every stage added up
+     for chunk in bar.chunks(questions, 64):                 # stage 1, counted as each chunk finishes
+         answers += llm.generate(chunk, sampling)
+     for chunk in bar.chunks(documents, 64):                 # stage 2 goes on counting on the same bar
+         summaries += llm.generate(chunk, sampling)
+     ```
+     or `bar.add()` after each unit (a training step, a page). One `Progress` per job, never one per stage.
+   - vLLM and other batch libraries: never one `generate(all_prompts)` call, which is silent until it ends.
+     Loop over `bar.chunks(prompts, n)` with a chunk that takes about a minute; vLLM still batches inside it.
+   - Resumed job: `Progress(total=..., done=already_done)`. Job with `shard:`: each part reports its own
+     share, TierHopper adds them up. Not Python: print `TIERHOPPER_PROGRESS <done> <total>` yourself.
+   - Only that report is the job's progress. A library's own bar (tqdm, vLLM, downloads) is shown as the
+     current step under its own name, never as the percentage of the job.
+   - To run the script locally too: `tierhopper helper <folder>` copies `tierhopper_job.py` there.
+6. Environment. A job can land on any provider and move between them, so it may count only on this:
+   - System tools on every machine: `git`, `curl`, `wget`, `gcc`, `g++` (TierHopper checks them when the
+     run starts and installs the missing ones). Anything else goes under `apt:`.
+   - Python packages: NOTHING is promised. The Python version and the preinstalled packages differ per
+     provider, so every package the job imports goes in `requirements.txt`, with versions pinned. Write code
+     that runs on Python 3.11 and 3.12.
+   - `tierhopper env` shows the machine each provider really gave on its latest runs (OS, Python, tools,
+     preinstalled packages, RAM, disk), measured there.
    There is no CUDA compiler (`nvcc`) by default, so vLLM runs with its built-in sampler
    (`VLLM_USE_FLASHINFER_SAMPLER=0` is set for you). Only if the job itself compiles GPU kernels at run
    time (custom CUDA extensions, JIT kernels) add `cuda_compiler: true`; it makes the machine start slower.
@@ -58,7 +80,7 @@ outputs: [results/]     # folders/files brought back
    background shell command. It exits when the job ends, with the results already downloaded, and that
    brings you back to tell the user — do not wait for them to ask whether it finished. Keep working on
    other things meanwhile; do not poll in a loop.
-   `job_status(job_id)` shows where it is at any moment; when `status` is `done`, `fetch_results(job_id, dest_dir=...)` brings the results back.
+   `job_status(job_id)` shows where it is at any moment (`count`: "282 of 1050 prompts", `current_step`); when `status` is `done`, `fetch_results(job_id, dest_dir=...)` brings the results back.
    `job_logs(job_id, contains="error")` shows what the job printed — use it to see why a job failed or is slow.
    `list_jobs()` finds a job_id (e.g. after a new session). Never query the TierHopper database directly.
    `pause_job`, `resume_job` and `cancel_job` control a job. Submit once: if a reply was cut off, call
@@ -77,6 +99,11 @@ really needs; do not pin `gpu.types` unless the user asks for a specific GPU.
   TierHopper itself asks its owner in the TierHopper app, with an approve button. Never relay that question
   and never run `tierhopper approve`. If a job is `awaiting_approval`, say once, in one line, that it is
   waiting for their OK in the TierHopper app, and keep waiting.
+- If a job is `needs_attention`, its program ended with an error on a machine that worked. TierHopper kept
+  it where it was (it does not move a failing program to another provider) and kept what it saved. Read
+  `job_logs`. Cause in the job's code or requirements: fix it and submit the fixed job. Job is right and the
+  machine lacked something TierHopper promises (item 6): tell the user; once that is fixed, `retry_job` sends
+  the same job again to the same provider, from its last save.
 - If `submit_job` answers that TierHopper is not set up yet, give the user the command it names. Nothing else
   about providers is yours to handle.
 - Local mode (no cloud scheduler): a job only moves forward when you call `job_status`, so check on it.

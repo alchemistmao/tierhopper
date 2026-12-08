@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { currentUser } from "@/lib/supabase";
 
-const ACTIONS = new Set(["approve", "deny", "pause", "resume", "results", "rerun"]);
+const ACTIONS = new Set(["approve", "deny", "pause", "resume", "cancel", "retry", "results", "rerun"]);
 
 /** Forwards a user action to the control plane, which owns all job state changes. */
 export async function POST(request: Request, { params }: { params: Promise<{ id: string; action: string }> }) {

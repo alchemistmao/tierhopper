@@ -84,7 +84,7 @@ NOT_SECRET = {"bucket", "teamspace", "username", "account_id", "user_id", "inges
 
 
 def get_secret(provider: str, field: str) -> str | None:
-    """Keychain first; environment (`TIERHOPPER_<PROVIDER>_<FIELD>`, e.g. from a Modal Secret) second."""
+    """Keychain first; environment (`TIERHOPPER_<PROVIDER>_<FIELD>`, e.g. the cloud service's variables) second."""
     try:
         value = keyring.get_password(SERVICE, _account(provider, field))
     except KeyringError:  # no keyring backend (Linux containers)

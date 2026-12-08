@@ -293,7 +293,8 @@ def test_a_job_with_its_own_image_only_goes_where_images_run_and_old_jobs_keep_t
     assert "image" not in plain.model_dump_json(exclude_none=True) and plain.spec_hash() != own.spec_hash()
     import hashlib
     import json
-    old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image"})
+    # `image` and `progress` came later: neither may change the hash of a job that was already running before.
+    old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image", "progress"})
     assert plain.spec_hash() == hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -322,28 +323,43 @@ def test_one_odd_run_does_not_rewrite_the_gpu_speed_table():
     assert stats["modal"].speed["H100"] <= static_speed("H100") * 2  # corrected, never multiplied by six
 
 
-def test_a_declared_size_is_planned_for_the_bad_case_seen_before():
-    from tierhopper.models import Attempt, EndReason, Job, JobStatus, Shard
-    from tierhopper.stats import OVERRUN_DEFAULT, overrun
-    from tierhopper.store import MemoryStore
+def test_lightning_tries_the_next_gpu_when_one_is_refused(monkeypatch):
+    import lightning_sdk
 
-    store = MemoryStore()
-    mine, other = store.get_or_create_project("mine"), store.get_or_create_project("other")
-    assert overrun(store, mine.id, {}) == OVERRUN_DEFAULT  # no record anywhere
+    from tierhopper.adapters import lightning_adapter as la
+    from tierhopper.adapters.base import AdapterError, AttemptPlan
+    from tierhopper.models import GpuOffer
+    from tierhopper.spec import JobSpec
 
-    def finished(project, declared_hours, real_t4_hours):
-        job = store.create_job(Job(project_id=project.id, name="j", spec={"estimate_hours": declared_hours},
-                                   spec_hash="h", status=JobStatus.DONE))
-        shard = store.create_shard(Shard(job_id=job.id, idx=0, total=1))
-        store.create_attempt(Attempt(shard_id=shard.id, provider_id="modal", gpu_type="T4",
-                                     end_reason=EndReason.COMPLETED, gpu_seconds=real_t4_hours * 3600))
+    asked = []
 
-    for real in (0.4, 0.5, 0.6):  # another project always ends well under what it declares
-        finished(other, 1.0, real)
-    assert overrun(store, mine.id, {}) == 1.0  # never planned smaller than declared
-    finished(mine, 1.0, 1.4)
-    finished(mine, 2.0, 4.0)
-    assert overrun(store, mine.id, {}) == 2.0  # too few of its own: everyone's record, bad case
-    finished(mine, 1.0, 7.8)
-    assert overrun(store, mine.id, {}) == 7.8  # its own record now: the worst it has done
-    assert overrun(store, other.id, {}) == 1.0
+    class Refused(Exception):
+        status, body = 403, "machine not allowed on this plan"
+
+    class FakeJob:
+        link = "https://example.test/job"
+
+        @staticmethod
+        def run(machine, **_):
+            asked.append(machine)
+            if machine == lightning_sdk.Machine.L40S:
+                raise Refused("response: 403")
+            return FakeJob()
+
+    monkeypatch.setattr(lightning_sdk, "Job", FakeJob)
+    monkeypatch.setattr(la, "_auth", lambda: None)
+    monkeypatch.setattr(la, "_teamspace", lambda: "org/space")
+    spec = JobSpec(name="j", entrypoint="python run.py")
+    plan = AttemptPlan(attempt_id="12345678abcd", job_id="j", spec=spec, package=b"",
+                       gpu=GpuOffer(type="L40S", vram_gb=48, usd_per_hour=2.14), runner_config={},
+                       package_url="https://example.test/pkg", gpu_fallbacks=["L4", "T4"])
+    ref = la.LightningAdapter().submit(plan)
+    assert ref["gpu"] == "L4" and len(asked) == 2 and "not allowed" in ref["refused"][0]
+
+    plan.gpu_fallbacks = []
+    try:
+        la.LightningAdapter().submit(plan)
+    except AdapterError as e:
+        assert "refused every GPU" in str(e) and "not allowed" in str(e)
+    else:
+        raise AssertionError("a refusal with nothing left to try must be reported")

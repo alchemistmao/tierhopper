@@ -91,10 +91,14 @@ gpu:
   min_vram_gb: 16        # per GPU
 estimate_hours: 1        # size of the job in hours on a T4; faster GPUs finish sooner
 timeout_minutes: 120
+progress: {unit: prompts}   # required: what the job counts, or `progress: none`
 outputs: [results/]      # what comes back
 ```
 
-The progress bar shows only what your script prints: a line like `progress 37 of 150` or `page 37 of 150`, counting the whole job. Nothing is guessed: a script that prints no such line is shown as active, with no percentage.
+Progress is part of the job: the yaml says what is counted and the script reports it with two lines,
+`bar = Progress(total=<the whole job>)` and `bar.add()` (from `tierhopper_job`, a file TierHopper puts in every
+job). The owner then sees "282 of 1050 prompts", a real percentage and the time left. Nothing is guessed, and a
+job sent without it is refused with what to add. The full standard is in [docs/job-progress.md](docs/job-progress.md).
 More options (checkpoints, shards, a temporary vLLM server, extra `apt` packages) are in [SPEC.md](SPEC.md).
 If your code compiles GPU kernels while it runs (it needs `nvcc`), add `cuda_compiler: true`: the machine
 then starts with the full CUDA toolkit, which is slower to start, so leave it off otherwise.

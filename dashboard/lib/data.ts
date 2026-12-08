@@ -13,6 +13,7 @@ export type ProjectRow = {
   statusLabel: string;
   progress: number;
   silent: boolean;  // running, but the job has printed no progress: shown as active, with no percentage
+  step: string | null;  // the stage a library bar shows right now; not the progress of the whole job
   count: string | null;
   line: string;
   eta: string;
@@ -21,7 +22,11 @@ export type ProjectRow = {
   startedAt: string;
   finishedAt: string | null;
   approval?: { reason: string; paid: boolean };
+  held?: Held;
 };
+
+/** A job whose program ended with an error: kept where it was, to be sent again to the same provider. */
+export type Held = { provider: string; lastLine: string };
 
 export type Overview = {
   progress: number;
@@ -59,6 +64,19 @@ function counter(job: Row): { done: number; total: number; unit: string; label: 
   const total = parts.reduce((s, p) => s + Number(p.total || 0), 0);
   if (!total) return null;
   return { done, total, unit, label: `${done} of ${total} ${unit}` };
+}
+
+/**
+ * The stage a library bar is showing ("Processed prompts 693 of 768"), for a running job. It is the current
+ * step under its own name, never the progress of the whole job: a job goes through several such bars.
+ */
+function step(job: Row): string | null {
+  if (job.status !== "running") return null;
+  const parts = Object.values((job.estimate?.steps ?? {}) as Record<string, Row>);
+  if (!parts.length) return null;
+  const latest = parts.reduce((a, b) => (String(a.at ?? "") >= String(b.at ?? "") ? a : b));
+  const text = `${latest.label} ${latest.done} of ${latest.total}`;
+  return Number(latest.done) < Number(latest.total) ? `Current step: ${text}` : `Last step finished: ${text}`;
 }
 
 /**
@@ -149,11 +167,16 @@ function explain(job: Row, attempts: Row[], providers: Map<string, Row>): string
       const moved = ordered.filter((a) => a.end_reason && a.end_reason !== "completed");
       const last = moved[moved.length - 1];
       const parts = current.length > 1 ? ` · ${current.length} parts in parallel` : "";
-      if (last) return `Running on ${where || "…"} · moved from ${providerName(last.provider_id, providers)} when ${WHY[last.end_reason] ?? "it stopped"}${parts}`;
+      if (last) return `Running on ${where || "…"} · moved from ${providerName(last.provider_id, providers)} when ${WHY[whyKey(last)] ?? "it stopped"}${parts}`;
       return `Running on ${where || "…"}${parts}`;
     }
     case "awaiting_approval":
-      return job.estimate?.approval?.reason ?? "Waiting for your OK";
+    {
+      const why = job.estimate?.approval?.reason ?? "Waiting for your OK";
+      const on = job.estimate?.provider ? providerName(job.estimate.provider, providers) : "";
+      if (!on || job.estimate?.approval?.paid) return why;
+      return `${why} · will run on ${on}${job.estimate?.gpu ? ` ${job.estimate.gpu}` : ""}, free`;
+    }
     case "queued":
       return "Waiting for a free GPU — starts as soon as one frees up";
     case "done": {
@@ -161,7 +184,12 @@ function explain(job: Row, attempts: Row[], providers: Map<string, Row>): string
       return `Results ready · ${used.length} provider${used.length === 1 ? "" : "s"}, ${money(spent)} spent`;
     }
     case "paused":
-      return "Paused by you — resumes from the last save";
+      return "Paused — resumes from the last save";
+    case "needs_attention": {
+      const h = job.estimate?.held;
+      if (!h) return "Stopped with an error";
+      return `Its program ended with an error on ${providerName(h.provider, providers)}${h.last_line ? `: ${h.last_line}` : ""}. Not moved to another provider${h.saved ? "; what it saved is kept" : ""}.`;
+    }
     case "failed":
       return "Stopped after repeated errors — see why";
     default:
@@ -240,6 +268,7 @@ export async function overview(): Promise<Overview> {
       progress: Number(j.progress) || 0,
       silent: j.status === "running" && !waiting && !(Number(j.progress) > 0) && !counter(j),
       count: counter(j)?.label ?? null,
+      step: step(j),
       line: explain(j, attempts.get(j.id) ?? [], providers),
       when: j.finished_at ?? j.started_at ?? j.created_at,
       startedAt: j.started_at ?? j.created_at,
@@ -249,6 +278,7 @@ export async function overview(): Promise<Overview> {
       approval: j.status === "awaiting_approval"
         ? { reason: j.estimate?.approval?.reason ?? "", paid: !!j.estimate?.approval?.paid }
         : undefined,
+      held: held(j, providers),
     };
   });
   // Order of execution: the most recently started project first.
@@ -330,6 +360,7 @@ export type JobDetail = {
   runningFor: string;
   progress: number;
   silent: boolean;
+  step: string | null;
   count: string | null;
   pace: string | null;
   timeLeft: string;
@@ -346,6 +377,7 @@ export type JobDetail = {
   gpuHistory: number[];
   logTail: string[];
   approval?: { reason: string; paid: boolean };
+  held?: Held;
 };
 
 const EVENT_TEXT: Record<string, (p: Row) => string> = {
@@ -359,13 +391,37 @@ const EVENT_TEXT: Record<string, (p: Row) => string> = {
   approval_requested: (p) => `Asked for your OK: ${p.reason}`,
   approved: (p) => `Approved (${p.channel})`,
   denied: () => "You declined",
-  paused: () => "Paused",
-  resumed: () => "Resumed",
+  paused: (p) => `Paused${by(p.channel)}`,
+  resumed: (p) => `Resumed${by(p.channel)}`,
+  cancelled: (p) => `Stopped for good${by(p.channel)}`,
+  held: (p) => `Its program ended with an error on ${p.provider}; kept here, not moved to another provider`,
+  retried: (p) => `Sent again to ${p.provider}${by(p.channel)}`,
   done: () => "Done — results ready",
   failed: (p) => `Stopped: ${p.reason}`,
   submit_failed: (p) => `Could not start on ${p.provider}`,
   spend_cap: () => "Paid option skipped: monthly cap reached",
 };
+
+/** Why a run ended. One withdrawn from a provider's queue never had a machine: it was not "taken back". */
+function whyKey(a: Row): string {
+  return String(a.message ?? "").startsWith("no GPU from ") ? "no_gpu_in_time" : a.end_reason;
+}
+
+function held(job: Row, providers: Map<string, Row>): Held | undefined {
+  const h = job.status === "needs_attention" ? job.estimate?.held : null;
+  return h ? { provider: providerName(h.provider, providers), lastLine: h.last_line ?? "" } : undefined;
+}
+
+/** Who asked for a pause, resume or stop. Empty for older records, which did not keep it. */
+function by(channel?: string): string {
+  const who: Record<string, string> = {
+    dashboard: "you, in this app",
+    whatsapp: "you, on WhatsApp",
+    cli: "the terminal",
+    mcp: "the program that sent the job",
+  };
+  return channel && who[channel] ? ` by ${who[channel]}` : "";
+}
 
 export async function jobDetail(id: string): Promise<JobDetail | null> {
   const db = dataClient();
@@ -412,7 +468,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
     const cur = byProvider.get(a.provider_id) ?? { seconds: 0, share: 0, whys: [] };
     cur.seconds += attemptSeconds(a);
     cur.share += Math.max(0, Number(a.progress_end ?? (a.ended_at ? a.progress_start : job.progress)) - Number(a.progress_start || 0));
-    cur.whys.push(!a.ended_at ? "here now" : a.end_reason === "completed" ? "finished here" : `stopped because ${WHY[a.end_reason] ?? "of an error"}`);
+    cur.whys.push(!a.ended_at ? "here now" : a.end_reason === "completed" ? "finished here" : `stopped because ${WHY[whyKey(a)] ?? "of an error"}`);
     byProvider.set(a.provider_id, cur);
   }
   const story = (whys: string[]) => {
@@ -431,6 +487,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
     progress: Number(job.progress) || 0,
     silent: job.status === "running" && !waiting && !(Number(job.progress) > 0) && !cnt,
     count: cnt?.label ?? null,
+    step: step(job),
     pace: paceText,
     timeLeft: job.status === "done" ? "0m" : waiting ? "not started" : duration(secs),
     providersUsed: new Set(attempts.map((a) => a.provider_id)).size,
@@ -450,6 +507,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
     })),
     approval: job.status === "awaiting_approval"
       ? { reason: job.estimate?.approval?.reason ?? "", paid: !!job.estimate?.approval?.paid } : undefined,
+    held: held(job, providers),
     gpu: metrics[0]
       ? { util: metrics[0].gpu_util, vramUsed: metrics[0].vram_used_mb, vramTotal: metrics[0].vram_total_mb, ts: metrics[0].ts }
       : null,

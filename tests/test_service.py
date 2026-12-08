@@ -355,7 +355,9 @@ def test_a_crash_reported_by_the_runner_ends_the_attempt_even_if_the_provider_ne
     th.tick()
     attempts = sorted(store.attempts.values(), key=lambda a: a.started_at)
     assert attempts[0].status.terminal and attempts[0].end_reason == EndReason.ERROR
-    assert len(attempts) == 2  # moved on to the other free GPU right away
+    # The program failed on a working machine: the job is held there, not moved to the other free GPU.
+    assert len(attempts) == 1 and kaggle.submitted == 0
+    assert next(iter(store.jobs.values())).status.value == "needs_attention"
 
 
 def test_the_done_message_says_how_long_how_much_where_and_what_it_cost(tmp_path):
@@ -450,9 +452,7 @@ def test_two_jobs_do_not_count_on_the_same_free_dollars(tmp_path):
     th, store = make(tmp_path, modal, kaggle)
     spec, _ = load_spec(EXAMPLE)
     fastest = max(store.get_provider("modal").gpu_catalog, key=lambda g: g.usd_per_hour)
-    from tierhopper.stats import OVERRUN_DEFAULT
-
-    one = job_cost(fastest, spec, None, spec.estimate_hours * OVERRUN_DEFAULT)  # no record yet: the bad case
+    one = job_cost(fastest, spec, None, spec.estimate_hours)  # no record yet: the size it declared
     budget = one * 1.5 + 1.0  # room for one job on the fastest GPU plus the reserve, not for two
     modal.credit_remaining = lambda provider, used_usd=0.0: CreditReading(budget, CreditUnit.USD, CreditSource.API)
     first = th.submit_job(EXAMPLE)
@@ -471,13 +471,13 @@ def test_a_provider_is_active_only_when_its_login_works_in_every_place(tmp_path,
     rows = th.check_providers(["kaggle"], retry_after_s=0)
     assert rows[0]["not_working_on"] == ["this computer"]
     assert store.get_provider("kaggle").status == ProviderStatus.UNAVAILABLE
-    monkeypatch.setenv("MODAL_TASK_ID", "ta-1")  # the cloud scheduler has a working copy of the login
+    monkeypatch.setenv("TIERHOPPER_PLACE", "cloud")  # the cloud scheduler has a working copy of the login
     kaggle.validate_credentials = lambda: ValidationResult(True, "ok")
     th.check_providers(["kaggle"], retry_after_s=0)
     p = store.get_provider("kaggle")
     assert p.health["cloud"]["ok"] and not p.health["this computer"]["ok"]
     assert p.status == ProviderStatus.UNAVAILABLE  # still broken on the computer: not shown as working
-    monkeypatch.delenv("MODAL_TASK_ID")
+    monkeypatch.delenv("TIERHOPPER_PLACE")
     th.check_providers(["kaggle"], retry_after_s=0)
     assert store.get_provider("kaggle").status == ProviderStatus.ACTIVE
 
