@@ -20,6 +20,11 @@ STATIC_SPEED = {
 
 
 MIN_RUNS = 2     # runs of a spec on a GPU before its pace is believed
+# The size a caller declares (`estimate_hours`) is a guess: over 40 finished jobs the real size went from 0.04x to
+# 7.8x of it, and one job passed 10x (measured 2026-12-08). Money is planned for the bad case, not the typical one.
+OVERRUN_PERCENTILE = 0.9
+OVERRUN_MIN_JOBS = 3     # finished jobs of a project before its own record is used
+OVERRUN_DEFAULT = 3.0    # with no record at all: about the bad case seen over every project
 MAX_DRIFT = 2.0  # learned speed stays within this factor of the static table
 
 
@@ -120,3 +125,33 @@ def estimate_hours(store: Store, spec_hash: str, target_gpu: str, stats: dict[st
     if not totals:
         return None
     return round(median(totals) / static_speed(target_gpu) / 3600, 3)
+
+
+def overrun(store: Store, project_id: str | None, stats: dict[str, ProviderStats]) -> float:
+    """How much bigger than declared a job of this project may turn out: the bad case of its finished jobs.
+
+    Never below 1: a job is not planned smaller than its caller said. The project's own record counts from
+    OVERRUN_MIN_JOBS jobs on; before that, every project's record; with none, OVERRUN_DEFAULT.
+    """
+    own: list[float] = []
+    everyone: list[float] = []
+    for job in store.list_jobs(status="done", limit=200):
+        declared = float((job.spec or {}).get("estimate_hours") or 0)
+        if declared <= 0:
+            continue
+        t4_seconds = 0.0
+        for shard in store.list_shards(job.id):
+            for a in store.list_attempts(shard.id):
+                speed = stats.get(a.provider_id, ProviderStats(a.provider_id)).speed_of(a.gpu_type)
+                t4_seconds += a.gpu_seconds * speed
+        if t4_seconds <= 0:
+            continue
+        ratio = t4_seconds / 3600 / declared
+        everyone.append(ratio)
+        if job.project_id == project_id:
+            own.append(ratio)
+    ratios = own if len(own) >= OVERRUN_MIN_JOBS else everyone
+    if len(ratios) < OVERRUN_MIN_JOBS:
+        return OVERRUN_DEFAULT
+    ratios.sort()
+    return round(max(1.0, ratios[min(len(ratios) - 1, int(OVERRUN_PERCENTILE * len(ratios)))]), 2)

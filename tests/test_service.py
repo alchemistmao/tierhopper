@@ -450,7 +450,9 @@ def test_two_jobs_do_not_count_on_the_same_free_dollars(tmp_path):
     th, store = make(tmp_path, modal, kaggle)
     spec, _ = load_spec(EXAMPLE)
     fastest = max(store.get_provider("modal").gpu_catalog, key=lambda g: g.usd_per_hour)
-    one = job_cost(fastest, spec, None, spec.estimate_hours)
+    from tierhopper.stats import OVERRUN_DEFAULT
+
+    one = job_cost(fastest, spec, None, spec.estimate_hours * OVERRUN_DEFAULT)  # no record yet: the bad case
     budget = one * 1.5 + 1.0  # room for one job on the fastest GPU plus the reserve, not for two
     modal.credit_remaining = lambda provider, used_usd=0.0: CreditReading(budget, CreditUnit.USD, CreditSource.API)
     first = th.submit_job(EXAMPLE)

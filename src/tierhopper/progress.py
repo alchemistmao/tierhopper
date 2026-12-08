@@ -1,8 +1,8 @@
-"""Smart progress: read "N of M" counters from a job's own output lines.
+"""Progress the job itself prints: "N of M" lines with a word saying what is counted.
 
-Jobs often print lines like "página 37 de 150", "page 37/150", "Epoch 3 of 10" or a tqdm bar.
-We turn the latest one into {done, total, unit} so the dashboard can say "37 of 150 pages"
-and estimate the time left from the recent pace, even when the script reports nothing else.
+A job that wants a progress bar prints lines like "progress 37 of 150", "página 37 de 150" or "Epoch 3 of 10".
+We turn the latest one into {done, total, unit}. Nothing else is read as progress: a bare "3/90" or a library's
+tqdm bar says nothing about the whole job (a job prints many of them), so it is never guessed from.
 """
 
 from __future__ import annotations
@@ -19,42 +19,30 @@ UNITS = {
     "epoch": "epochs", "epochs": "epochs", "época": "epochs", "epoca": "epochs",
     "batch": "batches", "batches": "batches", "lote": "batches", "lotes": "batches",
     "item": "items", "items": "items", "itens": "items", "sample": "samples", "samples": "samples",
-    "amostra": "samples", "amostras": "samples", "it": "items",
+    "amostra": "samples", "amostras": "samples",
+    "progress": "steps", "progresso": "steps",
 }
 # "<word> 37 de 150" / "37 of 150 <word>" / "37/150"; the unit word is optional.
 COUNTER = re.compile(
     r"(?:(?P<before>[^\W\d_]+)\s+)?(?P<done>\d{1,7})\s*(?:/|de|of|out of)\s*(?P<total>\d{1,7})"
     r"(?:\s+(?P<after>[^\W\d_]+))?",
     re.IGNORECASE)
-TQDM = re.compile(r"\|\s*(?P<done>\d{1,7})/(?P<total>\d{1,7})\s*\[")
 # Bars printed while a job gets ready (model weights, packages, GPU warm-up): not the job's work.
 SETUP = re.compile(r"^\W*(?:\([^)]*\)\s*)?(loading|downloading|fetching|capturing|installing|collecting|compiling)\b",
                    re.IGNORECASE)
 
 
 def parse_counter(lines: list[str]) -> dict | None:
-    """Latest counter with a named unit ("page 3 of 9"); else the latest generic one (tqdm, "3/90")."""
-    generic = None
-    for found in _counters(lines):
-        if found["unit"] != "items":
-            return found
-        generic = generic or found
-    return generic
-
-
-def _counters(lines: list[str]):
+    """The latest counter the job printed with its unit word ("page 3 of 9"); None when it printed none."""
     for line in reversed(lines):
         if SETUP.search(line):
             continue
-        match = TQDM.search(line) or COUNTER.search(line)
-        if not match:
-            continue
-        done, total = int(match["done"]), int(match["total"])
-        if total < 2 or done > total:  # dates, versions, ratios like 16/9
-            continue
-        groups = match.groupdict()
-        words = [(groups.get("before") or "").lower(), (groups.get("after") or "").lower()]
-        unit = next((UNITS[w] for w in words if w in UNITS), "items")
-        if unit == "items" and "/" in match.group(0) and not TQDM.search(line) and total < 20:
-            continue  # bare small fractions (dates like 01/10, ratios) are usually not progress
-        yield {"done": done, "total": total, "unit": unit}
+        for match in COUNTER.finditer(line):
+            done, total = int(match["done"]), int(match["total"])
+            if total < 2 or done > total:  # dates, versions, ratios like 16/9
+                continue
+            words = [(match["before"] or "").lower(), (match["after"] or "").lower()]
+            unit = next((UNITS[w] for w in words if w in UNITS), None)
+            if unit:
+                return {"done": done, "total": total, "unit": unit}
+    return None

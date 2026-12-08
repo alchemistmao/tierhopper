@@ -39,8 +39,12 @@ outputs: [results/]     # folders/files brought back
 4. Long jobs: add `checkpoint: {dir: checkpoints/, every_minutes: 10}` and make the script resume from
    `$TH_CHECKPOINT_DIR` when `$TH_RESUMED` is `1`. Write checkpoint files atomically (write a temp file,
    then rename) — the job can be stopped at any moment. Write progress (0..1) to `$TH_PROGRESS_FILE`.
-5. Progress: print one line per unit of work, like `page 37 of 150` (or `página 37 de 150`, `37/150 documents`,
-   a tqdm bar). TierHopper reads it and shows "37 of 150 pages" with a time-left estimate from the recent pace.
+5. Progress bar: it exists only if the script prints its progress. Print one line per unit of work, counting
+   the WHOLE job, with a word saying what is counted: `progress 37 of 150`, `page 37 of 150`,
+   `página 37 de 150`, `37 of 150 documents`, `epoch 3 of 10`. TierHopper shows exactly that everywhere the
+   job appears. A job with several stages prints one counter over all of them (not one per stage).
+   A bare `37/150` or a library's own bar (tqdm, vLLM, downloads) is NOT read: nothing is guessed. A job
+   that prints no such line is shown only as active, with no percentage and no time left.
 6. System tools: `git`, `curl` and `wget` are available on every provider; list anything else under `apt:`.
    There is no CUDA compiler (`nvcc`) by default, so vLLM runs with its built-in sampler
    (`VLLM_USE_FLASHINFER_SAMPLER=0` is set for you). Only if the job itself compiles GPU kernels at run

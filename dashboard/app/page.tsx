@@ -109,7 +109,9 @@ export default function Home() {
                   </div>
                 )}
               </div>
-              <div className="bar"><div className={`fill ${p.statusKey === "running" ? "shine" : ""} s-${p.statusKey}`} style={{ width: `${Math.round(p.progress * 100)}%`, background: "var(--c)" }} /></div>
+              <div className="bar" title={p.silent ? "Active. This job does not print its progress." : undefined}>{p.silent
+                ? <div className={`fill active s-${p.statusKey}`} />
+                : <div className={`fill ${p.statusKey === "running" ? "shine" : ""} s-${p.statusKey}`} style={{ width: `${Math.round(p.progress * 100)}%`, background: "var(--c)" }} />}</div>
               <div><span className={`pill s-${p.statusKey} ${p.statusKey === "running" ? "running" : ""}`}>{p.statusLabel}</span></div>
               <div className="eta">
                 {p.count && <span className="count">{p.count}</span>}

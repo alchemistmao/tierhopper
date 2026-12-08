@@ -24,7 +24,8 @@ SECRET_NAME = "tierhopper"
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install("pydantic>=2.8", "pyyaml>=6.0", "keyring>=25.0", "supabase>=2.0", "boto3>=1.34",
-                    "kaggle>=2.0", "modal", "fastapi[standard]", "python-multipart", "lightning-sdk",
+                    "kaggle>=2.0", "modal", "fastapi[standard]", "python-multipart",
+                    "lightning-sdk>=2026.11.20",  # older ones call an address Lightning retired (410)
                     "anthropic>=1.0", "pywebpush>=2.0")
     .env({"TIERHOPPER_REGISTRY": "/root/providers.yaml"})
     .add_local_file(PACKAGE / "providers.yaml", "/root/providers.yaml")

@@ -47,13 +47,12 @@ _STATUS = {
 
 
 def _auth() -> None:
-    """Prefer the official login file; fall back to Keychain/env values (control plane)."""
+    """Prefer the browser login of this machine; where there is none (the cloud scheduler), use the
+    organization's service-account key kept in the Keychain / Modal Secret."""
     if logged_in() and not os.environ.get("LIGHTNING_API_KEY"):
         return
-    user_id = credentials.get_secret("lightning", "user_id")
-    api_key = credentials.get_secret("lightning", "api_key")
-    if user_id and api_key:
-        os.environ["LIGHTNING_USER_ID"] = user_id
+    api_key = credentials.get_secret("lightning", "service_key")
+    if api_key:
         os.environ["LIGHTNING_API_KEY"] = api_key
 
 
@@ -70,17 +69,40 @@ def _teamspace() -> str:
     return ts
 
 
-def discover_teamspace() -> str:
-    """owner/teamspace of the logged-in user: the first teamspace the account belongs to."""
-    _auth()
-    from lightning_sdk.utils.resolve import _get_authed_user, _get_teamspace_names_for_authed_user
+def _account() -> tuple[str, str]:
+    """(owner/teamspace, teamspace id) of the logged-in account, read from the account itself.
 
-    user = _get_authed_user()
-    names = _get_teamspace_names_for_authed_user()
-    if not names:
+    A teamspace belongs either to the user or to an organization (Lightning moves personal accounts into
+    one), so the owner is read from the membership and never assumed to be the user."""
+    _auth()
+    from lightning_sdk.lightning_cloud.rest_client import LightningClient
+
+    client = LightningClient(max_tries=2)
+    spaces = client.projects_service_list_memberships().memberships or []
+    if not spaces:
         raise AdapterError("no Lightning teamspace found for this account")
-    first = names[0]
-    return first if "/" in first else f"{user.name}/{first}"
+    space = next((m for m in spaces if m.is_default), spaces[0])
+    if str(space.owner_type).lower().endswith("organization"):
+        owner = None
+        with contextlib.suppress(Exception):
+            orgs = client.organizations_service_list_organizations().organizations or []
+            owner = next((o.name for o in orgs if o.id == space.owner_id), None)
+        if owner is None:  # a service-account key scoped to the teamspace cannot list organizations
+            with contextlib.suppress(Exception):
+                owner = client.organizations_service_get_organization(space.owner_id).name
+        if owner is None:  # the name this machine's own login already found for the same teamspace
+            known = credentials.get_secret("lightning", "teamspace") or ""
+            owner = known.split("/")[0] if known.endswith(f"/{space.name}") else None
+        if owner is None:
+            raise AdapterError("the Lightning teamspace belongs to an organization this login cannot see")
+    else:
+        owner = client.auth_service_get_user().username
+    return f"{owner}/{space.name}", space.project_id
+
+
+def discover_teamspace() -> str:
+    """owner/teamspace of the logged-in account."""
+    return _account()[0]
 
 
 def import_login_credentials() -> bool:
@@ -101,17 +123,22 @@ class LightningAdapter:
 
     def validate_credentials(self) -> ValidationResult:
         try:
-            _auth()
-            from lightning_sdk.utils.resolve import _get_authed_user
-
-            user = _get_authed_user()
+            teamspace, _ = _account()
         except Exception as e:  # noqa: BLE001
             return ValidationResult(False, redact(f"Lightning auth failed: {e}"))
-        return ValidationResult(True, f"Lightning login valid for {user.name}")
+        if credentials.get_secret("lightning", "teamspace") != teamspace:
+            credentials.set_secret("lightning", "teamspace", teamspace)  # the account moved (e.g. into an org)
+        return ValidationResult(True, f"Lightning login valid · teamspace {teamspace}")
 
     def credit_remaining(self, provider: Provider, used_usd: float = 0.0) -> CreditReading:
         total = provider.credit_model.amount
-        return CreditReading(max(total - used_usd, 0.0), CreditUnit.USD, CreditSource.ESTIMATE, total=total)
+        try:  # the balance Lightning itself shows for the teamspace
+            from lightning_sdk.lightning_cloud.rest_client import LightningClient
+
+            balance = LightningClient(max_tries=2).billing_service_get_project_balance(_account()[1]).balance
+            return CreditReading(float(balance), CreditUnit.USD, CreditSource.API, total=total)
+        except Exception:  # noqa: BLE001 - no login on this machine (cloud scheduler) or Lightning not answering
+            return CreditReading(max(total - used_usd, 0.0), CreditUnit.USD, CreditSource.ESTIMATE, total=total)
 
     def submit(self, plan: AttemptPlan) -> dict[str, Any]:
         if not plan.package_url:

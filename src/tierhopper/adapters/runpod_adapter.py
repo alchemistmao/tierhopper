@@ -30,7 +30,7 @@ from tierhopper.adapters.lightning_adapter import SYSTEM_TOOLS
 from tierhopper.models import AttemptStatus, CreditSource, CreditUnit, Provider
 from tierhopper.redact import redact
 
-REST = "https://rest.runpod.io/v1"
+REST = "https://api.runpod.io/v2"  # v1 (rest.runpod.io) was retired on 2026-11-15
 GRAPHQL = "https://api.runpod.io/graphql"
 IMAGE = "runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04"
 GPU_IDS = {"RTX-4090": "NVIDIA GeForce RTX 4090", "A40": "NVIDIA A40", "A100-80GB": "NVIDIA A100 80GB PCIe",
@@ -102,19 +102,16 @@ class RunPodAdapter:
         script = " && ".join(steps) + "; echo '[tierhopper] runner finished'; sleep infinity"
         body = {
             "name": f"th-{plan.attempt_id[:8]}",
-            "imageName": IMAGE,
-            "computeType": "GPU",
-            "gpuTypeIds": [gpu_id],
-            "gpuCount": plan.spec.gpu.count,
-            "containerDiskInGb": 40,
-            "cloudType": "SECURE",
-            "interruptible": False,
+            "image": IMAGE,
+            "gpu": {"id": gpu_id, "count": plan.spec.gpu.count},
+            "disk": 40,
+            "cloud": "SECURE",
             "env": {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config)},
-            "dockerEntrypoint": ["bash", "-c"],
-            "dockerStartCmd": [script],
-        }
+            "entrypoint": ["bash", "-c"],
+            "cmd": [script],
+        }  # no `queue`: when the GPU has no capacity the call fails and the job moves on
         pod = _call("POST", f"{REST}/pods", body)
-        return {"pod_id": pod["id"], "cost_per_hr": pod.get("costPerHr")}
+        return {"pod_id": pod["id"], "cost_per_hr": pod.get("cost")}
 
     def poll(self, ref: dict[str, Any]) -> AttemptState:
         try:
@@ -123,11 +120,11 @@ class RunPodAdapter:
             if "404" in str(e):
                 return AttemptState(AttemptStatus.LOST, message="pod no longer exists")
             raise
-        status = (pod or {}).get("desiredStatus", "RUNNING")
+        status = (pod or {}).get("status", "RUNNING")
         if status == "TERMINATED":
-            return AttemptState(AttemptStatus.LOST, message=pod.get("lastStatusChange"))
-        if status == "EXITED":
-            return AttemptState(AttemptStatus.FAILED, message=pod.get("lastStatusChange"))
+            return AttemptState(AttemptStatus.LOST, message="pod was terminated")
+        if status in ("EXITED", "ERROR"):
+            return AttemptState(AttemptStatus.FAILED, message=f"pod {status.lower()}")
         return AttemptState(AttemptStatus.RUNNING)
 
     def fetch_outputs(self, ref: dict[str, Any], dest: Path, result: dict | None = None) -> list[Path]:

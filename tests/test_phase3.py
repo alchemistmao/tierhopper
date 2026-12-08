@@ -320,3 +320,30 @@ def test_one_odd_run_does_not_rewrite_the_gpu_speed_table():
     _learn_speed(store, [run("A100-80GB", 5770), run("A100-80GB", 5770)] + [run("H100", 284) for _ in range(6)],
                  stats)
     assert stats["modal"].speed["H100"] <= static_speed("H100") * 2  # corrected, never multiplied by six
+
+
+def test_a_declared_size_is_planned_for_the_bad_case_seen_before():
+    from tierhopper.models import Attempt, EndReason, Job, JobStatus, Shard
+    from tierhopper.stats import OVERRUN_DEFAULT, overrun
+    from tierhopper.store import MemoryStore
+
+    store = MemoryStore()
+    mine, other = store.get_or_create_project("mine"), store.get_or_create_project("other")
+    assert overrun(store, mine.id, {}) == OVERRUN_DEFAULT  # no record anywhere
+
+    def finished(project, declared_hours, real_t4_hours):
+        job = store.create_job(Job(project_id=project.id, name="j", spec={"estimate_hours": declared_hours},
+                                   spec_hash="h", status=JobStatus.DONE))
+        shard = store.create_shard(Shard(job_id=job.id, idx=0, total=1))
+        store.create_attempt(Attempt(shard_id=shard.id, provider_id="modal", gpu_type="T4",
+                                     end_reason=EndReason.COMPLETED, gpu_seconds=real_t4_hours * 3600))
+
+    for real in (0.4, 0.5, 0.6):  # another project always ends well under what it declares
+        finished(other, 1.0, real)
+    assert overrun(store, mine.id, {}) == 1.0  # never planned smaller than declared
+    finished(mine, 1.0, 1.4)
+    finished(mine, 2.0, 4.0)
+    assert overrun(store, mine.id, {}) == 2.0  # too few of its own: everyone's record, bad case
+    finished(mine, 1.0, 7.8)
+    assert overrun(store, mine.id, {}) == 7.8  # its own record now: the worst it has done
+    assert overrun(store, other.id, {}) == 1.0

@@ -12,6 +12,7 @@ export type ProjectRow = {
   statusKey: string;
   statusLabel: string;
   progress: number;
+  silent: boolean;  // running, but the job has printed no progress: shown as active, with no percentage
   count: string | null;
   line: string;
   eta: string;
@@ -45,14 +46,9 @@ const now = () => Date.now();
 const savedOn = (a: Row) => (Number(a.cost_usd || 0) > 0 ? 0 : Number(a.market_cost_usd || 0));
 const secondsSince = (iso?: string | null) => (iso ? (now() - new Date(iso).getTime()) / 1000 : 0);
 
-function eta(job: Row): number | null {
-  if (job.status === "done") return 0;
-  const p = Number(job.progress) || 0;
-  const elapsed = secondsSince(job.started_at);
-  if (job.status === "running" && p > 0.02 && elapsed > 0) return (elapsed / p) * (1 - p);
-  const hours = job.estimate?.gpu_hours;
-  return hours ? Math.max(hours * 3600 * (1 - p) - (job.status === "running" ? elapsed : 0), 60) : null;
-}
+// Time left comes only from a steady pace of printed progress (paceEta). Dividing the time so far by the
+// percentage assumes every percent takes the same time, which was false by a factor of ten on a real job.
+const eta = (job: Row): number | null => (job.status === "done" ? 0 : null);
 
 /** "37 of 150 pages", summed over the job's parts when they count the same thing. */
 function counter(job: Row): { done: number; total: number; unit: string; label: string } | null {
@@ -65,20 +61,36 @@ function counter(job: Row): { done: number; total: number; unit: string; label: 
   return { done, total, unit, label: `${done} of ${total} ${unit}` };
 }
 
-/** Seconds left from the recent pace (last ~15 min of progress samples); null if not enough data. */
-function paceEta(samples: Row[], progress: number): number | null {
+/**
+ * Seconds left, from the pace of the progress the job printed. Null unless that pace is steady: a job whose
+ * progress comes in a few big jumps of very different lengths (one print per stage) says nothing about what
+ * is left, and neither does one that has gone much longer than usual without a new print.
+ */
+export function paceEta(samples: Row[], progress: number, nowMs: number = now()): number | null {
   const pts = samples
     .filter((m) => m.progress != null)
     .map((m) => ({ t: new Date(m.ts).getTime() / 1000, p: Number(m.progress) }))
     .sort((a, b) => a.t - b.t);
-  if (pts.length < 2) return null;
-  const last = pts[pts.length - 1];
-  const window = pts.filter((x) => x.t >= last.t - 900);
-  const first = window.length >= 2 ? window[0] : pts[0];
-  const dp = last.p - first.p;
-  const dt = last.t - first.t;
-  if (dp <= 0 || dt < 60) return null;
-  return Math.max(0, ((1 - Math.max(progress, last.p)) / dp) * dt);
+  // Each time the printed progress moved forward: when, and how many seconds each 1% took since the last time.
+  if (!pts.length) return null;
+  const steps: { t: number; rate: number }[] = [];
+  let prev = pts[0];
+  for (const x of pts) {
+    if (x.p > prev.p) {
+      steps.push({ t: x.t, rate: (x.t - prev.t) / ((x.p - prev.p) * 100) });
+      prev = x;
+    }
+  }
+  const recent = steps.slice(-8);
+  if (recent.length < 4) return null;                       // too few prints to know a pace
+  const rates = recent.map((s) => s.rate).sort((a, b) => a - b);
+  const typical = rates[Math.floor(rates.length / 2)];
+  if (rates[rates.length - 1] > 3 * Math.max(rates[0], 0.001)) return null;  // uneven: stages, not a pace
+  const p = Math.max(progress, prev.p);
+  const silence = nowMs / 1000 - prev.t;
+  const gaps = recent.slice(1).map((s, i) => s.t - recent[i].t).sort((a, b) => a - b);
+  if (silence > 3 * Math.max(gaps[Math.floor(gaps.length / 2)], 60)) return null;  // went quiet: unknown
+  return Math.max(0, typical * (1 - p) * 100 - silence);
 }
 
 async function paceByJob(jobs: Row[], attempts: Map<string, Row[]>) {
@@ -226,13 +238,14 @@ export async function overview(): Promise<Overview> {
       statusKey: st.key,
       statusLabel: st.label,
       progress: Number(j.progress) || 0,
+      silent: j.status === "running" && !waiting && !(Number(j.progress) > 0) && !counter(j),
       count: counter(j)?.label ?? null,
       line: explain(j, attempts.get(j.id) ?? [], providers),
       when: j.finished_at ?? j.started_at ?? j.created_at,
       startedAt: j.started_at ?? j.created_at,
       finishedAt: j.finished_at ?? null,
       etaSeconds: secs,
-      eta: j.status === "done" ? "" : j.status === "queued" ? "in line" : waiting ? "in the provider's queue" : secs == null ? "—" : `${duration(secs)} left`,
+      eta: j.status === "done" ? "" : j.status === "queued" ? "in line" : waiting ? "in the provider's queue" : secs == null ? (j.status === "running" ? "active" : "—") : `${duration(secs)} left`,
       approval: j.status === "awaiting_approval"
         ? { reason: j.estimate?.approval?.reason ?? "", paid: !!j.estimate?.approval?.paid }
         : undefined,
@@ -302,7 +315,7 @@ export async function overview(): Promise<Overview> {
   for (const r of rows) counts[r.statusKey] = (counts[r.statusKey] ?? 0) + 1;
   const milestones = [10, 25, 50, 100].map((m) => ({ label: `$${m}`, hit: savedMonth >= m }));
   return {
-    progress, timeLeft: active.length ? duration(timeLeft) : "—", spentMonth, savedMonth, streakDays, counts, projects: rows,
+    progress, timeLeft: timeLeft > 0 ? duration(timeLeft) : "—", spentMonth, savedMonth, streakDays, counts, projects: rows,
     credits: creditRows, milestones, gpuHoursMonth, moves, savedTotal, gpuHoursTotal, savedSince,
   };
 }
@@ -316,6 +329,7 @@ export type JobDetail = {
   line: string;
   runningFor: string;
   progress: number;
+  silent: boolean;
   count: string | null;
   pace: string | null;
   timeLeft: string;
@@ -365,7 +379,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
   const latestAttempt = attempts[attempts.length - 1];
   const metrics = latestAttempt
     ? (((await db.from("metrics").select("ts,gpu_util,vram_used_mb,vram_total_mb,progress").eq("attempt_id", latestAttempt.id)
-        .order("ts", { ascending: false }).limit(120)).data ?? []) as Row[])
+        .order("ts", { ascending: false }).limit(600)).data ?? []) as Row[])
     : [];
   const paced = job.status === "running" ? paceEta(metrics, Number(job.progress) || 0) : null;
   const secs = waiting ? null : paced ?? eta(job);  // nothing has run yet: there is no time left to state
@@ -415,6 +429,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
     line: waiting ? `Waiting for a machine on ${waiting.where} · ${duration(waiting.seconds)} in its queue · not started yet` : "",
     runningFor: duration(started ? ((job.finished_at ? new Date(job.finished_at).getTime() : now()) - new Date(started).getTime()) / 1000 : null),
     progress: Number(job.progress) || 0,
+    silent: job.status === "running" && !waiting && !(Number(job.progress) > 0) && !cnt,
     count: cnt?.label ?? null,
     pace: paceText,
     timeLeft: job.status === "done" ? "0m" : waiting ? "not started" : duration(secs),

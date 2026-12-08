@@ -37,7 +37,7 @@ from tierhopper.redact import redact
 from tierhopper.registry import sync_registry
 from tierhopper.routing import COST_MARGIN, Candidate, plan_route, speed_of
 from tierhopper.spec import JobSpec, load_spec
-from tierhopper.stats import ProviderStats, compute_stats, estimate_t4_hours
+from tierhopper.stats import ProviderStats, compute_stats, estimate_t4_hours, overrun
 from tierhopper.storage_r2 import Keys
 from tierhopper.store.base import NotFound, Store
 
@@ -401,11 +401,16 @@ class TierHopper:
                 "providers": sorted({a.provider_id for a in running}), **base}
 
     def _t4_hours(self, spec: JobSpec, stats: dict) -> tuple[float | None, str]:
-        """The job's size in T4-equivalent GPU-hours: history first, then the spec's `estimate_hours`."""
+        """The job's size in T4-equivalent GPU-hours: its own history first, else the declared size times the
+        bad case of how far declared sizes were off."""
         hours = estimate_t4_hours(self.store, spec.spec_hash(), stats)
         if hours is not None:
-            return hours, "history"
-        return (spec.estimate_hours, "spec") if spec.estimate_hours else (None, "unknown")
+            return hours, "history"  # the same job ran before: its real size
+        if not spec.estimate_hours:
+            return None, "unknown"
+        # Only the caller's word: plan for how far such words were off before, so free credit is not overrun.
+        project = self.store.get_or_create_project(spec.project).id if spec.project else None
+        return round(spec.estimate_hours * overrun(self.store, project, stats), 3), "spec"
 
     @staticmethod
     def _estimate(best: Candidate | None, stats: dict, t4_hours: float | None, source: str) -> dict[str, Any]:
@@ -821,16 +826,12 @@ class TierHopper:
         kind = body.get("kind")
         progress, guessed = body.get("progress"), False
         counter = parse_counter([str(x) for x in (body.get("lines") or body.get("tail") or [])])
-        previous = (job.estimate.get("counters") or {}).get(str(shard.idx))
-        if counter and counter["unit"] == "items" and (
-                job.spec.get("progress_file") or (previous and previous["unit"] != "items")):
-            counter = None  # a download/install bar, not the job's work: the job reports its own progress
         if counter:  # "37 of 150 pages", read from the job's own output
             counters = dict(job.estimate.get("counters") or {})
             counters[str(shard.idx)] = counter
             job.estimate["counters"] = counters
             if not isinstance(progress, int | float):
-                # Read from the output, so a guess: only the end of the job makes it 100%.
+                # Printed by the job; only the end of the job makes it 100%.
                 progress, guessed = min(counter["done"] / counter["total"], 0.99), True
         if isinstance(progress, int | float):
             body = {**body, "progress": progress}

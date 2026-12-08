@@ -27,7 +27,7 @@ app.add_typer(control_app, name="control")
 CONTROL_SECRETS = [("supabase", "url"), ("supabase", "secret_key"), ("dashboard", "allowed_email"),
                    ("r2", "account_id"), ("r2", "access_key_id"),
                    ("r2", "secret_access_key"), ("r2", "bucket"), ("kaggle", "api_token"),
-                   ("lightning", "user_id"), ("lightning", "api_key"), ("lightning", "teamspace"),
+                   ("lightning", "service_key"), ("lightning", "teamspace"),
                    ("runpod", "api_key"), ("anthropic", "api_key"), ("callmebot", "phone"), ("callmebot", "apikey"),
                    ("control", "ingest_secret"), ("control", "ingest_url"), ("control", "action_secret"),
                    ("control", "action_url"), ("control", "dashboard_secret"), ("control", "vapid_private"),
@@ -207,6 +207,27 @@ def discover(dry_run: bool = typer.Option(False, "--dry-run", help="Research and
 def connect(provider_id: str = typer.Argument(..., help="kaggle | modal | lightning | runpod")) -> None:
     """Connect a provider: official login or pasted key → Keychain → validation → GPU smoke test → active."""
     _connect(_service(), provider_id)
+
+
+@app.command("lightning-key", rich_help_panel="Providers and credit")
+def lightning_key() -> None:
+    """Store the Lightning service-account key the cloud scheduler uses (hidden input, kept in the Keychain)."""
+    import os
+
+    from tierhopper.adapters import lightning_adapter as la
+
+    key = typer.prompt("Lightning service-account key", hide_input=True).strip()
+    if not key:
+        _fail("no key typed")
+    os.environ["LIGHTNING_API_KEY"] = key  # try it exactly as the cloud scheduler will use it
+    try:
+        teamspace = la.discover_teamspace()
+    except Exception as e:  # noqa: BLE001
+        from tierhopper.redact import redact
+
+        _fail(redact(f"Lightning did not accept this key: {e}").replace(key, "***"))
+    credentials.set_secret("lightning", "service_key", key)
+    typer.echo(f"✓ key accepted (teamspace {teamspace}) and stored in the Keychain")
 
 
 def _connect(th, provider_id: str) -> None:

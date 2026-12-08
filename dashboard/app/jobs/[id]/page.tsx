@@ -57,11 +57,21 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           </div>
         )}
 
+        {d.silent && (
+          <section className="card section progress-card">
+            <div className="progress-head">
+              <b>Active</b>
+              <span className="muted">This job does not print its progress</span>
+            </div>
+            <div className="bar" style={{ height: 12 }}><div className={`fill active s-${d.statusKey}`} /></div>
+          </section>
+        )}
+
         {(d.count || d.progress > 0) && d.statusKey !== "done" && (
           <section className="card section progress-card">
             <div className="progress-head">
               <b>{d.count ?? `${Math.round(d.progress * 100)}% done`}</b>
-              <span className="mono muted">{Math.round(d.progress * 100)}%{d.statusKey === "running" ? ` · ~${d.timeLeft} left` : ""}</span>
+              <span className="mono muted">{Math.round(d.progress * 100)}%{d.statusKey === "running" && d.timeLeft !== "—" ? ` · ~${d.timeLeft} left` : ""}</span>
             </div>
             <div className="bar" style={{ height: 12 }}>
               <div className={`fill ${d.statusKey === "running" ? "shine" : ""} s-${d.statusKey}`} style={{ width: `${Math.round(d.progress * 100)}%`, background: "var(--c)" }} />
@@ -72,7 +82,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
 
         <div className="tiles">
           <div className="card tile"><div className="h">{d.line ? "Waiting for" : "Running for"}</div><b>{d.runningFor}</b></div>
-          <div className="card tile"><div className="h">Time left</div><b>{d.statusKey === "done" ? "—" : d.line ? "not started" : `~${d.timeLeft}`}</b></div>
+          <div className="card tile"><div className="h">Time left</div><b>{d.statusKey === "done" ? "—" : d.line ? "not started" : d.timeLeft === "—" ? "—" : `~${d.timeLeft}`}</b></div>
           <div className="card tile"><div className="h">Providers used</div><b>{d.providersUsed}</b></div>
           <div className="card tile save"><div className="h">Saved</div><b>{money(d.saved)}</b></div>
         </div>
@@ -82,7 +92,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           {d.journey.length ? (
             <div className="journey">
               <span className="mark" style={{ left: 0 }}>started {clock(d.startedAt)}</span>
-              <span className="mark" style={{ right: 0 }}>{d.statusKey === "done" ? "finished" : "done ≈"} {clock(d.finishAt)}</span>
+              {(d.statusKey === "done" || d.finishAt) && <span className="mark" style={{ right: 0 }}>{d.statusKey === "done" ? "finished" : "done ≈"} {clock(d.finishAt)}</span>}
               <div className="jbar">
                 {d.journey.map((j, i) => (
                   <div key={i} className={`jseg ${j.waiting ? "waiting" : ""}`} style={{ width: `${(j.seconds / total) * 100}%`, background: j.waiting ? undefined : j.color }} title={`${j.name} · ${j.waiting ? "waited " : ""}${duration(j.seconds)}${j.waiting ? " for a machine" : ""}`}>
