@@ -121,7 +121,7 @@ providers:
     gpu_catalog:
       - {type: L4, vram_gb: 24, usd_per_hour: 0.43}
       - {type: RTX-4090, vram_gb: 24, usd_per_hour: 0.69}
-      - {type: A40, vram_gb: 48, usd_per_hour: 0.40}
+      - {type: A40, vram_gb: 48, usd_per_hour: 0.59}   # what RunPod billed on 4 runs (2026-12-09); 0.40 was wrong
       - {type: A100-80GB, vram_gb: 80, usd_per_hour: 1.64}
     max_session_hours: null
     max_concurrent: 2
