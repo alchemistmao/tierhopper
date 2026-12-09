@@ -49,6 +49,18 @@ export type Overview = {
 
 const now = () => Date.now();
 /** Savings = market value of GPU time that cost nothing. Paid time shows up under "spent" instead. */
+/** An attempt still running has no time or cost written yet (they are set when it ends). Count it live:
+ * time since it started, at the GPU's catalog price, and for a paid provider at the rate it was rented for. */
+function live(rows: Row[], providers: Map<string, Row>): Row[] {
+  return rows.map((a) => {
+    if (a.ended_at || a.status !== "running" || !a.started_at) return a;
+    const p = providers.get(a.provider_id);
+    const price = Number(((p?.gpu_catalog ?? []) as Row[]).find((g) => g.type === a.gpu_type)?.usd_per_hour || 0);
+    const hours = secondsSince(a.started_at) / 3600;
+    const rate = Number(a.external_ref?.cost_per_hr || price);
+    return { ...a, gpu_seconds: hours * 3600, market_cost_usd: hours * price, cost_usd: p?.kind === "paid" ? hours * rate : 0 };
+  });
+}
 const savedOn = (a: Row) => (Number(a.cost_usd || 0) > 0 ? 0 : Number(a.market_cost_usd || 0));
 const secondsSince = (iso?: string | null) => (iso ? (now() - new Date(iso).getTime()) / 1000 : 0);
 
@@ -206,7 +218,7 @@ async function load() {
   // Every attempt ever, for the all-time savings card. Read in pages: the API returns 1000 rows at most.
   const allAttempts: Row[] = [];
   for (let from = 0; from < 20000; from += 1000) {
-    const page = await db.from("attempts").select("gpu_seconds,cost_usd,market_cost_usd,started_at")
+    const page = await db.from("attempts").select("provider_id,gpu_type,status,ended_at,external_ref,gpu_seconds,cost_usd,market_cost_usd,started_at")
       .order("started_at").range(from, from + 999);
     allAttempts.push(...((page.data ?? []) as Row[]));
     if ((page.data ?? []).length < 1000) break;
@@ -216,15 +228,16 @@ async function load() {
     db.from("providers").select("*").order("id"),
     db.from("projects").select("id,slug,name"),
     db.from("credit_snapshots").select("*").order("measured_at", { ascending: false }).limit(200),
-    db.from("attempts").select("provider_id,gpu_seconds,cost_usd,market_cost_usd,started_at").gte("started_at", monthStart.toISOString()),
+    db.from("attempts").select("provider_id,gpu_type,status,ended_at,external_ref,gpu_seconds,cost_usd,market_cost_usd,started_at").gte("started_at", monthStart.toISOString()),
   ]);
+  const providerMap = new Map(((providers.data ?? []) as Row[]).map((p) => [p.id, p]));
   return {
     jobs: (jobs.data ?? []) as Row[],
-    providers: new Map(((providers.data ?? []) as Row[]).map((p) => [p.id, p])),
+    providers: providerMap,
     projects: new Map(((projects.data ?? []) as Row[]).map((p) => [p.id, p])),
     credits: (credits.data ?? []) as Row[],
-    monthAttempts: (monthAttempts.data ?? []) as Row[],
-    allAttempts,
+    monthAttempts: live((monthAttempts.data ?? []) as Row[], providerMap),
+    allAttempts: live(allAttempts, providerMap),
   };
 }
 
