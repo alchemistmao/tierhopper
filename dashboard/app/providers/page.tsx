@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { Shell } from "@/components/Shell";
-import { providerCards, suggestions } from "@/lib/data";
+import { providerCards, usable } from "@/lib/data";
 import { currentUser } from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +17,7 @@ function gift(cm: Record<string, unknown>) {
 
 export default async function Providers() {
   if (!(await currentUser())) redirect("/login");
-  const [cards, found] = await Promise.all([providerCards(), suggestions()]);
+  const [cards, found] = await Promise.all([providerCards(), usable()]);
   return (
     <Shell>
       <div className="h" style={{ marginBottom: 14 }}>GPU sources</div>
@@ -51,19 +51,18 @@ export default async function Providers() {
         })}
       </div>
 
-      <div className="h" style={{ margin: "28px 0 14px" }}>Found by weekly discovery</div>
-      {!found.length && <p className="muted">Nothing yet. TierHopper looks for new free GPU tiers every Monday.</p>}
+      <div className="h" style={{ margin: "28px 0 6px" }}>More free GPUs you can use</div>
+      <p className="muted" style={{ marginTop: 0 }}>
+        Checked every Monday: free credit confirmed today on the provider&apos;s own page, open to anyone, NVIDIA GPUs,
+        jobs start through an official API, the terms allow it, and people report using it. Only those that pass are listed.
+      </p>
+      {!found.length && <p className="muted">None right now.</p>}
       <div className="cards">
         {found.map((f) => (
-          <section key={f.name} className="card pcard locked">
-            <div className="dtitle" style={{ margin: 0 }}>
-              <b style={{ fontSize: 16 }}>{f.name}</b>
-              <span className={`pill ${f.status === "qualified" ? "s-done" : f.status === "rejected" ? "s-stopped" : "s-need"}`}>
-                {f.status === "qualified" ? "Looks good" : f.status === "rejected" ? "Not usable" : "Needs a look"}
-              </span>
-            </div>
-            <div className="muted">{f.summary}</div>
-            <div className="check">{Math.round(Number(f.confidence) * 100)}% confidence · {f.reason}</div>
+          <section key={f.id} className="card pcard locked">
+            <b style={{ fontSize: 16 }}>{f.name}</b>
+            <div className="muted">{f.text}</div>
+            {(f.phone || f.card) && <div className="check">Sign-up asks for {[f.phone && "a phone", f.card && "a card"].filter(Boolean).join(" and ")}</div>}
             <a className="btn" href={f.url} target="_blank" rel="noopener noreferrer">Open page ↗</a>
           </section>
         ))}

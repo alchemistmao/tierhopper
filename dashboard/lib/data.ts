@@ -537,7 +537,8 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
 export async function providerCards() {
   const db = dataClient();
   const rows = ((await db.from("providers").select("*").order("id")).data ?? []) as Row[];
-  return rows.map((p) => ({
+  // Discovered providers are listed apart (usable()); a disabled one is not shown anywhere.
+  return rows.filter((p) => p.source !== "discovery" && p.status !== "disabled").map((p) => ({
     id: p.id,
     name: p.name,
     kind: p.kind,
@@ -610,10 +611,19 @@ export async function report(days = 30): Promise<Report> {
   };
 }
 
-export async function suggestions() {
+/** Free GPU sources found by the weekly discovery that passed every check (see discovery.py): free credit
+ * confirmed today, open to anyone, NVIDIA, runs batch jobs, official API, terms allow it, and people report
+ * using it. Anything else is never shown. */
+export async function usable() {
   const db = dataClient();
-  const res = await db.from("discovery_findings").select("name,url,summary,confidence,status,reason,run_at").order("run_at", { ascending: false }).limit(30);
-  if (res.error) return []; // table not created yet
-  const seen = new Set<string>();
-  return ((res.data ?? []) as Row[]).filter((f) => (seen.has(f.name) ? false : (seen.add(f.name), true)));
+  const rows = ((await db.from("providers").select("id,name,signup_url,requirements,credit_model,status,source")
+    .eq("source", "discovery").eq("status", "pending_adapter").order("name")).data ?? []) as Row[];
+  return rows.map((p) => ({
+    id: p.id as string,
+    name: p.name as string,
+    url: p.signup_url as string,
+    text: (p.requirements?.notes ?? "") as string,
+    phone: !!p.requirements?.phone,
+    card: !!p.requirements?.card,
+  }));
 }

@@ -5,26 +5,50 @@ from test_service import FakeAdapter, make
 from tierhopper import discovery
 
 GOOD = {"name": "NovaGPU", "url": "https://novagpu.example/pricing", "summary": "$20 free credit monthly",
-        "credit_type": "monthly_usd", "credit_amount": 20, "gpu_types": ["T4"], "official_api": "yes",
+        "credit_type": "monthly_usd", "credit_amount": 20, "gpu_types": ["T4"], "free_credit_today": "yes",
+        "open_to_anyone": "yes", "nvidia_gpu": "yes", "runs_batch_jobs": "yes", "official_api": "yes",
         "headless_jobs": "yes", "api_docs_url": "https://novagpu.example/docs", "tos_allows_automation": "yes",
-        "requires_phone": True, "requires_card": False, "confidence": 0.9,
+        "requires_phone": True, "requires_card": False,
+        "community_reports": [{"url": "https://www.reddit.com/r/LocalLLaMA/x", "date": "2026-10-01",
+                               "says": "Got the $20 and trained a LoRA on it."}],
+        "community_verdict": "works", "problems": "", "confidence": 0.9,
         "evidence_urls": ["https://novagpu.example/pricing"]}
 
 
-def test_rules_are_enforced_in_code():
+def test_only_fully_confirmed_offers_are_usable():
     known = {"modal", "kaggle"}
     assert discovery.judge(GOOD, known).status == "qualified"
-    assert discovery.judge({**GOOD, "headless_jobs": "no"}, known).status == "rejected"  # browser-only notebook
-    assert discovery.judge({**GOOD, "official_api": "no"}, known).status == "rejected"
-    unverified = discovery.judge({**GOOD, "headless_jobs": "unknown"}, known)
-    assert unverified.status == "needs_review" and "not verified" in unverified.reason
-    no_tos = discovery.judge({**GOOD, "tos_allows_automation": "no"}, known)
-    assert no_tos.status == "rejected" and "terms" in no_tos.reason
-    unknown_tos = discovery.judge({**GOOD, "tos_allows_automation": "unknown"}, known)
-    assert unknown_tos.status == "needs_review" and unknown_tos.confidence < discovery.CONFIDENCE_BAR
+    for key in ("free_credit_today", "open_to_anyone", "nvidia_gpu", "runs_batch_jobs", "official_api",
+                "headless_jobs", "tos_allows_automation"):
+        assert discovery.judge({**GOOD, key: "no"}, known).status == "rejected", key
+        assert discovery.judge({**GOOD, key: "unknown"}, known).status == "unverified", key
+    assert discovery.judge({**GOOD, "community_verdict": "problems"}, known).status == "rejected"
+    assert discovery.judge({**GOOD, "community_verdict": "none_found"}, known).status == "unverified"
+    own_site_only = [{"url": "https://blog.novagpu.example/free", "date": "2026-10-01", "says": "free!"}]
+    assert discovery.judge({**GOOD, "community_reports": own_site_only}, known).status == "unverified"
+    assert discovery.judge({**GOOD, "confidence": 0.7}, known).status == "unverified"
     assert discovery.judge({**GOOD, "name": "Modal"}, known).status == "known"
-    assert discovery.judge({**GOOD, "confidence": 0.5}, known).status == "needs_review"
     assert discovery.judge({**GOOD, "url": "http://insecure.example"}, known).status == "rejected"
+    card = discovery.judge({**GOOD, "problems": "GPUs often busy."}, known).summary
+    assert "Catch: GPUs often busy." in card and "People say: Got the $20" in card
+
+
+def test_a_provider_found_earlier_that_fails_the_recheck_is_disabled(tmp_path):
+    from tierhopper.models import ProviderStatus
+
+    th, store = make(tmp_path, FakeAdapter("modal", [], 1), FakeAdapter("kaggle", [], 5))
+    old = discovery.judge({**GOOD, "name": "OldGPU"}, set())
+    store.upsert_provider(discovery.to_provider(old))
+    seen = []
+    turns = [SimpleNamespace(stop_reason="tool_use", content=[SimpleNamespace(
+                 type="tool_use", name="report_offer", id="t1",
+                 input={**GOOD, "name": "OldGPU", "open_to_anyone": "no"})]),
+             SimpleNamespace(stop_reason="end_turn", content=[])]
+    client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(
+        stream=lambda **k: (seen.append(k["messages"][0]["content"]), FakeStream(turns[len(seen) - 1]))[1])))
+    out = discovery.run_discovery(store, client=client)
+    assert "RECHECK" in seen[0] and "OldGPU" in seen[0]
+    assert out["removed"] == ["oldgpu"] and store.get_provider("oldgpu").status == ProviderStatus.DISABLED
 
 
 class FakeStream:
@@ -92,7 +116,7 @@ def test_a_run_settles_open_candidates_skips_rejected_ones_and_says_what_it_cost
     from tierhopper import discovery
 
     findings = [  # newest first
-        {"name": "Baseten", "status": "needs_review"},
+        {"name": "Baseten", "status": "unverified"},
         {"name": "AMD Developer Cloud (AMD AI Developer Program)", "status": "needs_review"},
         {"name": "AMD Developer Cloud (AMD AI Developer Program credits)", "status": "needs_review"},
         {"name": "Thunder Compute", "status": "rejected"},
