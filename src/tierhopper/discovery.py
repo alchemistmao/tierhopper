@@ -149,6 +149,9 @@ class Finding:
     provider_id: str | None = None
 
 
+STORED = {"unverified": "needs_review"}  # discovery_findings.status check: qualified | needs_review | rejected
+
+
 def slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40] or "provider"
 
@@ -333,7 +336,7 @@ def run_discovery(store: Any, notifier: Any = None, client: Any = None, dry_run:
                                unresolved=unresolved, rejected=rejected,
                                recheck=[p.name for p in found_before], usage=usage)
     findings = [judge(o, known) for o in offers]
-    added, still = [], set()
+    added, still, errors = [], set(), []
     for f in findings:
         if f.status == "known":
             continue
@@ -348,9 +351,15 @@ def run_discovery(store: Any, notifier: Any = None, client: Any = None, dry_run:
 
                     notifier.whatsapp.send(integration_card(provider) +
                                            "\n(New: TierHopper still needs an adapter for this one.)")
-            store.add_finding({"name": f.name, "url": f.url, "summary": f.summary, "confidence": f.confidence,
-                               "official_api": f.official_api, "headless": f.headless, "tos_ok": f.tos_ok,
-                               "status": f.status, "reason": f.reason, "provider_id": f.provider_id})
+            # The table allows qualified | needs_review | rejected: "unverified" is stored as needs_review.
+            # One finding that cannot be saved must not lose the rest of a paid research run.
+            try:
+                store.add_finding({"name": f.name, "url": f.url, "summary": f.summary, "confidence": f.confidence,
+                                   "official_api": f.official_api, "headless": f.headless, "tos_ok": f.tos_ok,
+                                   "status": STORED.get(f.status, f.status), "reason": f.reason,
+                                   "provider_id": f.provider_id})
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{f.name}: {type(exc).__name__}")
     # A provider found earlier that did not pass again is no longer shown.
     removed = [p.id for p in found_before if p.status != ProviderStatus.DISABLED
                and not any(p.id == q or slug(p.name)[:18] == q[:18] for q in still)]
@@ -361,6 +370,7 @@ def run_discovery(store: Any, notifier: Any = None, client: Any = None, dry_run:
             p.notes = "did not pass the latest discovery check"
             store.upsert_provider(p)
     return {"summary": summary, "reported": len(offers), "added_to_registry": added, "removed": removed,
+            "save_errors": errors, "offers": offers,
             "settled_from_earlier": [f.name for f in findings if f.status in ("qualified", "rejected")
                                      and any(slug(f.name)[:18] == slug(u)[:18] for u in unresolved)],
             "usage": usage, "token_cost_usd": token_cost_usd(usage),

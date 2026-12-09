@@ -48,6 +48,7 @@ def test_a_provider_found_earlier_that_fails_the_recheck_is_disabled(tmp_path):
         stream=lambda **k: (seen.append(k["messages"][0]["content"]), FakeStream(turns[len(seen) - 1]))[1])))
     out = discovery.run_discovery(store, client=client)
     assert "RECHECK" in seen[0] and "OldGPU" in seen[0]
+    assert all(f["status"] in ("qualified", "needs_review", "rejected") for f in store.findings)  # db check
     assert out["removed"] == ["oldgpu"] and store.get_provider("oldgpu").status == ProviderStatus.DISABLED
 
 
