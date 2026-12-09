@@ -29,7 +29,8 @@ export type ProjectRow = {
 export type Held = { provider: string; lastLine: string };
 
 export type Overview = {
-  progress: number;
+  progress: number | null;  // of the jobs running now that report progress; null when there is none
+  measuredJobs: number;  // how many jobs that is
   timeLeft: string;
   spentMonth: number;
   savedMonth: number;
@@ -285,7 +286,10 @@ export async function overview(): Promise<Overview> {
   rows.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 
   const active = rows.filter((r) => ["running", "need", "wait", "paused"].includes(r.statusKey));
-  const progress = active.length ? active.reduce((s, r) => s + r.progress, 0) / active.length : rows.length ? 1 : 0;
+  // The top bar is about what is running now and reports its progress. A job that is waiting, paused or held
+  // is not running: counting it as 0% would drag the bar down and contradict the job's own bar.
+  const measured = rows.filter((r) => r.statusKey === "running" && !r.silent);
+  const progress = measured.length ? measured.reduce((s, r) => s + r.progress, 0) / measured.length : null;
   const timeLeft = Math.max(0, ...active.map((r) => r.etaSeconds ?? 0));
   const spentMonth = monthAttempts.reduce((s, a) => s + Number(a.cost_usd || 0), 0);
   const savedMonth = monthAttempts.reduce((s, a) => s + savedOn(a), 0);
@@ -345,7 +349,8 @@ export async function overview(): Promise<Overview> {
   for (const r of rows) counts[r.statusKey] = (counts[r.statusKey] ?? 0) + 1;
   const milestones = [10, 25, 50, 100].map((m) => ({ label: `$${m}`, hit: savedMonth >= m }));
   return {
-    progress, timeLeft: timeLeft > 0 ? duration(timeLeft) : "—", spentMonth, savedMonth, streakDays, counts, projects: rows,
+    progress,
+    measuredJobs: measured.length, timeLeft: timeLeft > 0 ? duration(timeLeft) : "—", spentMonth, savedMonth, streakDays, counts, projects: rows,
     credits: creditRows, milestones, gpuHoursMonth, moves, savedTotal, gpuHoursTotal, savedSince,
   };
 }

@@ -60,6 +60,7 @@ export default function Home() {
     if (e.key === "k") rows[Math.max(i - 1, 0)]?.focus();
   };
 
+  const measured = data?.measuredJobs ?? 0;
   const pct = Math.round((data?.progress ?? 0) * 100);
   const c = data?.counts ?? {};
   return (
@@ -68,8 +69,10 @@ export default function Home() {
       <section className="card overall">
         <div className="overall-top">
           <div>
-            <div className="h">All projects</div>
-            <div className="big"><span className="mono">{data ? pct : "–"}</span>% done</div>
+            <div className="h">{measured > 1 ? `Running now · average of ${measured} jobs` : "Running now"}</div>
+            {measured
+              ? <div className="big"><span className="mono">{pct}</span>% done</div>
+              : <div className="big">{!data ? "–" : c.running ? "Running" : "Nothing running"}</div>}
           </div>
           <div className="stats">
             <div className="stat"><b>{data?.timeLeft ?? "—"}</b><small>time left</small></div>
