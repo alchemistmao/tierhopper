@@ -93,3 +93,49 @@ def test_the_jobs_time_is_a_length_counted_on_its_machine_not_a_clock_time_set_w
     minutes = th._spec(job).timeout_minutes
     assert "deadline_ts" not in cfg
     assert cfg["budget_s"] == int(minutes * 60 - min(15 * 60, minutes * 60 / 4))
+
+
+def test_a_job_that_declares_its_disk_only_goes_where_that_much_is_free():
+    from tierhopper.adapters.runpod_adapter import disk_gb
+    from tierhopper.models import Limits
+
+    measured = Limits(disk_free_gb=353)
+    assert measured.disk_refusal(None) is None and measured.disk_refusal(300) is None
+    assert measured.disk_refusal(400) == "gives 353 GB of free disk (this job needs 400 GB)"
+    assert Limits().disk_refusal(60) == "its free disk has not been measured yet (this job needs 60 GB)"
+    assert Limits().disk_refusal(None) is None  # a job that declares nothing goes anywhere, as before
+    assert Limits(disk_per_job=True).disk_refusal(500) is None
+    # RunPod: the pod's disk is the job's need plus what the pod itself was measured using, never under 40 GB.
+    assert (disk_gb(None), disk_gb(10), disk_gb(60), disk_gb(60.5)) == (40, 40, 74, 75)
+
+
+def test_routing_refuses_a_provider_without_the_declared_disk(tmp_path):
+    from tierhopper.routing import plan_route
+    from tierhopper.spec import load_spec
+
+    th, store = make(tmp_path, FakeAdapter("modal", [], 9), FakeAdapter("kaggle", [], 1))
+    spec, _ = load_spec(EXAMPLE)
+    providers = store.list_providers()
+    assert plan_route(spec, providers, {})[0]
+    taken, rejected = plan_route(spec.model_copy(update={"disk_gb": 60}), providers, {})
+    assert not taken and all("has not been measured yet" in r.reason for r in rejected if r.provider_id in
+                             ("modal", "kaggle"))
+    assert spec.spec_hash() == spec.model_copy(update={"disk_gb": 60}).spec_hash()
+
+
+def test_the_error_shown_is_the_cause_not_the_wrapper_that_reported_it():
+    from tierhopper.service import error_line
+
+    log = """Writing model shards:   0%|          | 0/1 [00:12<?, ?it/s]
+Traceback (most recent call last):
+  File "/job/merge.py", line 45, in main
+safetensors._safetensors_rust.SafetensorError: Error while serializing: I/O error: No space left on device (os error 28)
+Traceback (most recent call last):
+  File "/job/main.py", line 27, in main
+subprocess.CalledProcessError: Command '['/usr/bin/python', 'merge.py']' returned non-zero exit status 1.
+job ended: error (exit 1, 45s)"""
+    assert error_line(log).endswith("No space left on device (os error 28)")
+    assert error_line("gcc: not found\njob ended: error (exit 1, 5s)") == "gcc: not found"
+    assert error_line("subprocess.CalledProcessError: Command 'x' returned non-zero exit status 1.").startswith(
+        "subprocess.CalledProcessError")
+    assert error_line("") == ""

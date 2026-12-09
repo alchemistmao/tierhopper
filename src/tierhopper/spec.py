@@ -84,6 +84,9 @@ class JobSpec(_Strict):
     apt: list[str] = Field(default_factory=list)  # extra system packages (git, curl, wget are always there)
     gpu: GpuRequirement = Field(default_factory=GpuRequirement)
     estimate_hours: float | None = Field(default=None, gt=0)
+    # Free disk the job needs for everything it downloads and writes (model weights, merged models, datasets,
+    # results). Declared: the job only goes where that much is free. Not declared: nothing is promised.
+    disk_gb: float | None = Field(default=None, gt=0, le=1000)
     timeout_minutes: int = Field(default=60, ge=1, le=24 * 60)
     checkpoint: CheckpointConfig | None = None
     progress_file: str | None = None
@@ -112,7 +115,7 @@ class JobSpec(_Strict):
 
     def spec_hash(self) -> str:
         """Stable hash of the fields that affect runtime (used for history-based estimates)."""
-        relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid", "progress"})
+        relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid", "progress", "disk_gb"})
         if relevant.get("image") is None:
             relevant.pop("image")  # jobs written before `image:` existed keep their hash, and their history
         raw = json.dumps(relevant, sort_keys=True).encode()

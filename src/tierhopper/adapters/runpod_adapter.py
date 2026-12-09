@@ -32,6 +32,17 @@ from tierhopper.redact import redact
 
 REST = "https://api.runpod.io/v2"  # v1 (rest.runpod.io) was retired on 2026-11-15
 GRAPHQL = "https://api.runpod.io/graphql"
+DISK_GB = 40  # every pod's disk, unless the job declares it needs more
+DISK_BASE_GB = 14  # taken on the pod when the job starts: 13.6 GB measured on a 40 GB disk (2026-12-09)
+
+
+def disk_gb(needed: float | None) -> int:
+    """The pod's disk: what the job says it needs free, on top of what the pod itself already uses."""
+    import math
+
+    return max(DISK_GB, math.ceil((needed or 0) + DISK_BASE_GB))
+
+
 IMAGE = "runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04"
 GPU_IDS = {"RTX-4090": "NVIDIA GeForce RTX 4090", "A40": "NVIDIA A40", "A100-80GB": "NVIDIA A100 80GB PCIe",
            "L4": "NVIDIA L4", "L40S": "NVIDIA L40S", "H100": "NVIDIA H100 80GB HBM3"}
@@ -104,7 +115,7 @@ class RunPodAdapter:
             "name": f"th-{plan.attempt_id[:8]}",
             "image": IMAGE,
             "gpu": {"id": gpu_id, "count": plan.spec.gpu.count},
-            "disk": 40,
+            "disk": disk_gb(plan.spec.disk_gb),
             "cloud": "SECURE",
             "env": {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config)},
             "entrypoint": ["bash", "-c"],

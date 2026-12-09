@@ -293,8 +293,8 @@ def test_a_job_with_its_own_image_only_goes_where_images_run_and_old_jobs_keep_t
     assert "image" not in plain.model_dump_json(exclude_none=True) and plain.spec_hash() != own.spec_hash()
     import hashlib
     import json
-    # `image` and `progress` came later: neither may change the hash of a job that was already running before.
-    old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image", "progress"})
+    # `image`, `progress` and `disk_gb` came later: none may change the hash of a job that ran before them.
+    old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image", "progress", "disk_gb"})
     assert plain.spec_hash() == hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()[:16]
 
 

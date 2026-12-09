@@ -32,6 +32,7 @@ gpu:
   min_vram_gb: 16       # per GPU
 estimate_hours: 1       # size of the job in hours ON A T4; faster GPUs finish proportionally sooner
 timeout_minutes: 120
+disk_gb: 60             # free disk the job needs for what it downloads and writes; omit for small jobs
 progress: {unit: prompts}   # REQUIRED: what the job counts (pages, prompts, steps...), or `progress: none`
 outputs: [results/]     # folders/files brought back
 ```
@@ -66,6 +67,11 @@ outputs: [results/]     # folders/files brought back
    - Python packages: NOTHING is promised. The Python version and the preinstalled packages differ per
      provider, so every package the job imports goes in `requirements.txt`, with versions pinned. Write code
      that runs on Python 3.11 and 3.12.
+   - Disk: NOTHING is promised unless the job declares `disk_gb`, the free space it needs for everything it
+     downloads and writes (model weights, a merged model, datasets, results). A job that downloads a model
+     and saves another copy of it needs room for both. With `disk_gb` the job only goes where that much is
+     free; without it a machine may have as little as 26 GB free and the job fails with "No space left on
+     device".
    - `tierhopper env` shows the machine each provider really gave on its latest runs (OS, Python, tools,
      preinstalled packages, RAM, disk), measured there.
    There is no CUDA compiler (`nvcc`) by default, so vLLM runs with its built-in sampler

@@ -55,6 +55,15 @@ NO_GPU_PREFIX = "no GPU from "  # how the message of a run withdrawn from a prov
 NO_GPU_IN_TIME = "gave it no machine in time"
 
 
+def error_line(log: str) -> str:
+    """The line of a failed program's output that says what went wrong. A Python program that starts another
+    one ends with a `CalledProcessError` naming only the command: the cause is the error printed before it."""
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip() and not ln.strip().startswith("job ended:")]
+    raised = [ln for ln in lines if re.match(r"[\w.]+(Error|Exception|Exit|Interrupt)\b.*:", ln)]
+    cause = [ln for ln in raised if "CalledProcessError" not in ln]
+    return (cause or raised or lines or [""])[-1]
+
+
 def place() -> str:
     """Where this process starts jobs from. Each place has its own copy of the provider logins."""
     return "cloud" if os.environ.get("TIERHOPPER_PLACE") == "cloud" else "this computer"
@@ -1192,8 +1201,7 @@ class TierHopper:
         `retry` sends it back to this same provider."""
         attempt.external_ref = {**attempt.external_ref, "program_error": True}
         self.store.update_attempt(attempt)
-        last = next((ln.strip() for ln in reversed((attempt.message or "").splitlines())
-                     if ln.strip() and not ln.strip().startswith("job ended:")), "")
+        last = error_line(attempt.message or "")
         job = self.store.get_job(job.id)
         if job.status in (JobStatus.PAUSED, JobStatus.CANCELLED, JobStatus.DONE, JobStatus.FAILED):
             return

@@ -89,6 +89,7 @@ entrypoint: python run.py --split test
 requirements: requirements.txt
 gpu:
   min_vram_gb: 16        # per GPU
+disk_gb: 60              # free disk the job needs for what it downloads and writes (omit for small jobs)
 estimate_hours: 1        # size of the job in hours on a T4; faster GPUs finish sooner
 timeout_minutes: 120
 progress: {unit: prompts}   # required: what the job counts, or `progress: none`

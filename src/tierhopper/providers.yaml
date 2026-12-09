@@ -103,6 +103,7 @@ providers:
       package_inline_mb: 0        # the job always downloads its folder (needs storage)
       package_fetch_mb: 20        # the size its runs were seen with; bigger is unverified
       custom_image: false         # the adapter starts its own fixed image
+      disk_free_gb: 353           # 353.4 GB free when a job started on a T4 (2026-12-08)
       start_minutes: 15
       start_give_up_minutes: 120
     spend_cap_usd: 0
@@ -126,8 +127,10 @@ providers:
     max_concurrent: 2
     limits:
       package_inline_mb: 0        # the job always downloads its folder (needs storage)
-      package_fetch_mb: 20        # the size its runs were seen with; bigger is unverified
+      package_fetch_mb: 200       # a 155 MB folder was downloaded and ran on an A40 (2026-12-09)
       custom_image: false
+      disk_per_job: true          # the pod's disk is asked for per job: its disk_gb + disk_base_gb (min 40 GB)
+      disk_base_gb: 14            # 13.6 GB were already taken on a 40 GB pod when the job started (2026-12-09)
       start_minutes: 15
       start_give_up_minutes: 60   # a paid machine that does not start is not waited for
     spend_cap_usd: 20

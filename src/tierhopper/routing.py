@@ -86,6 +86,10 @@ def plan_route(
             rejected.append(Rejection(p.id, f"takes job folders up to {limit / 2**20:g} MB packed "
                                             f"(this one is {package_bytes / 2**20:.1f} MB)"))
             continue
+        no_disk = p.limits.disk_refusal(spec.disk_gb)
+        if no_disk:
+            rejected.append(Rejection(p.id, no_disk))
+            continue
         if spec.image and not p.limits.custom_image:
             rejected.append(Rejection(p.id, "cannot run the job's own container image"))
             continue

@@ -110,10 +110,27 @@ class Limits(BaseModel):
     # seen working with a real run of that size.
     package_fetch_mb: float | None = None
     custom_image: bool = False  # runs the container image a job names in `image:`
+    # Free disk a job finds when it starts, as measured on a real run. None = not measured yet: a job that
+    # declares `disk_gb` is not sent there.
+    disk_free_gb: float | None = None
+    # The provider gives each machine the disk we ask for: the job's `disk_gb` plus `disk_base_gb`, the space
+    # measured as already taken on its machine when the job starts.
+    disk_per_job: bool = False
+    disk_base_gb: float = 0.0
     # A machine normally arrives within `start_minutes`; past it the job moves if another place can take it.
     start_minutes: float | None = None
     # Past this without a machine the run is withdrawn and the part goes back to the queue, whatever else.
     start_give_up_minutes: float = 120.0
+
+    def disk_refusal(self, need_gb: float | None) -> str | None:
+        """Why a job that needs this much free disk cannot run here, or None if it can."""
+        if not need_gb or self.disk_per_job:
+            return None
+        if self.disk_free_gb is None:
+            return f"its free disk has not been measured yet (this job needs {need_gb:g} GB)"
+        if self.disk_free_gb < need_gb:
+            return f"gives {self.disk_free_gb:g} GB of free disk (this job needs {need_gb:g} GB)"
+        return None
 
     def package_bytes(self, storage: bool) -> int:
         """Largest job folder this provider takes, given whether the owner has storage configured."""
