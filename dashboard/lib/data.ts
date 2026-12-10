@@ -210,7 +210,12 @@ function explain(job: Row, attempts: Row[], providers: Map<string, Row>): string
     {
       const why = job.estimate?.approval?.reason ?? "Waiting for your OK";
       const on = job.estimate?.provider ? providerName(job.estimate.provider, providers) : "";
-      if (!on || job.estimate?.approval?.paid) return why;
+      const paid = job.estimate?.approval?.paid;
+      if (paid?.options?.length) {
+        const from = Math.min(...paid.options.map((o: { usd: number }) => Number(o.usd)));
+        return `No free GPU can run it now · choose a paid machine, from ~${money(from)}`;
+      }
+      if (!on || paid) return why;
       return `${why} · will run on ${on}${job.estimate?.gpu ? ` ${job.estimate.gpu}` : ""}, free`;
     }
     case "queued":

@@ -5,7 +5,7 @@ import { Shell, type PaletteItem } from "@/components/Shell";
 import { play } from "@/components/sound";
 import { jobAction, usePoll } from "@/components/usePoll";
 import { StopButton } from "@/components/StopButton";
-import { PaidChoices } from "@/components/PaidChoices";
+import { ChooseMachine } from "@/components/PaidChoices";
 import { ago, money } from "@/lib/labels";
 import type { Overview } from "@/lib/data";
 
@@ -108,13 +108,14 @@ export default function Home() {
                 {p.project && p.project !== "default" ? `${p.project} · ` : ""}{p.name}
                 <small>{p.line}</small>
                 {(p.approval || ["running", "wait", "need", "paused"].includes(p.statusKey)) && (<>
-                  {p.approval && p.approval.options.length > 0 && (
-                    <PaidChoices options={p.approval.options} busy={!!busy} onChoose={(i) => act(p.id, "approve", { option: i })} />
-                  )}
                   <div className="need-actions">
+                    {p.approval && p.approval.options.length > 0 && (
+                      <ChooseMachine name={p.name} reason={p.approval.reason} options={p.approval.options} busy={!!busy}
+                        onChoose={(i) => act(p.id, "approve", { option: i })} onWait={() => act(p.id, "deny")} />
+                    )}
                     {p.approval && !p.approval.options.length && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "approve")}>Approve</button>}
                     {p.held && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "retry")}>Send again to {p.held.provider}</button>}
-                    {p.approval?.paid && <button className="btn" disabled={!!busy} onClick={() => act(p.id, "deny")}>Wait for free credit</button>}
+                    {p.approval?.paid && !p.approval.options.length && <button className="btn" disabled={!!busy} onClick={() => act(p.id, "deny")}>Wait for free credit</button>}
                     <StopButton disabled={!!busy} onStop={() => act(p.id, "cancel")} />
                   </div>
                 </>)}

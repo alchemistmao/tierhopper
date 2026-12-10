@@ -269,9 +269,20 @@ code.cmd { display: block; font: 12px var(--mono); padding: 8px 10px; background
   .stats { gap: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
-.paid-choices { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 12px; }
-.paid-choice { display: grid; grid-template-columns: 10px 1fr auto auto; align-items: center; gap: 12px;
-  padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 8px; }
+.paid-choices { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 14px; }
+.paid-choice { display: grid; grid-template-columns: 10px minmax(200px, 1.6fr) 110px 90px 90px auto; align-items: center;
+  gap: 14px; padding: 10px 12px; border: 1px solid var(--line-2); border-radius: 8px; }
+.paid-choice.head { border: 0; padding: 0 12px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
+.paid-choice.best { border-color: color-mix(in srgb, var(--need) 55%, transparent); }
 .paid-choice .dot { width: 10px; height: 10px; border-radius: 50%; }
-.paid-choice .what, .paid-choice .est { display: flex; flex-direction: column; }
-.paid-choice .est { text-align: right; }
+.paid-choice .tag { margin-left: 8px; padding: 1px 6px; border-radius: 5px; font-size: 11px; border: 1px solid var(--line-2); color: var(--muted, inherit); }
+.choose { width: min(820px, calc(100vw - 32px)); padding: 20px 22px; max-height: 80vh; overflow: auto; }
+.choose-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.choose p { margin: 10px 0 12px; font-size: 13px; line-height: 1.5; }
+@media (max-width: 720px) {
+  .paid-choice { grid-template-columns: 10px 1fr auto; grid-template-areas: "dot name total" ". price time" ". go go"; row-gap: 6px; }
+  .paid-choice > :nth-child(1) { grid-area: dot; } .paid-choice > :nth-child(2) { grid-area: name; }
+  .paid-choice > :nth-child(3) { grid-area: price; font-size: 12px; } .paid-choice > :nth-child(4) { grid-area: time; font-size: 12px; text-align: right; }
+  .paid-choice > :nth-child(5) { grid-area: total; } .paid-choice > :nth-child(6) { grid-area: go; width: 100%; }
+  .paid-choice.head { display: none; }
+}
