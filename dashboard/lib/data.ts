@@ -23,7 +23,27 @@ export type ProjectRow = {
   finishedAt: string | null;
   approval?: Approval;
   held?: Held;
+  spend?: Spend;
 };
+
+/** A GPU type as people say it: A100-80GB → A100 80 GB, RTX-4090 → RTX 4090. */
+function gpuName(gpu: string): string {
+  return gpu.replace(/-(\d+)GB$/, " $1 GB").replace(/-/g, " ");
+}
+
+/** Money a job has spent so far, and how fast it is spending now (paid machines that are running). */
+export type Spend = { usd: number; perHour: number };
+
+function spendOf(rows: Row[], providers: Map<string, Row>): Spend | undefined {
+  const now = live(rows, providers);
+  const usd = now.reduce((t, a) => t + Number(a.cost_usd || 0), 0);
+  const rate = (a: Row) => Number(a.external_ref?.cost_per_hr ||
+    ((providers.get(a.provider_id)?.gpu_catalog ?? []) as Row[]).find((g) => g.type === a.gpu_type)?.usd_per_hour || 0);
+  const perHour = now
+    .filter((a) => !a.ended_at && a.status === "running" && providers.get(a.provider_id)?.kind === "paid")
+    .reduce((t, a) => t + rate(a), 0);
+  return usd > 0 || perHour > 0 ? { usd, perHour } : undefined;
+}
 
 /** One paid machine the owner can choose: where, which GPU, and the estimated time and price. */
 export type PaidOption = {
@@ -199,7 +219,8 @@ function explain(job: Row, attempts: Row[], providers: Map<string, Row>): string
   if (waiting) return `Waiting for a machine on ${waiting.where} · ${duration(waiting.seconds)} in its queue · not started yet`;
   switch (job.status) {
     case "running": {
-      const where = [...new Set(current.map((a) => providerName(a.provider_id, providers)))].join(" + ");
+      const where = [...new Set(current.map((a) =>
+        `${providerName(a.provider_id, providers)}${a.gpu_type ? ` · ${gpuName(a.gpu_type)}` : ""}`))].join(" + ");
       const moved = ordered.filter((a) => a.end_reason && a.end_reason !== "completed");
       const last = moved[moved.length - 1];
       const parts = current.length > 1 ? ` · ${current.length} parts in parallel` : "";
@@ -320,6 +341,7 @@ export async function overview(): Promise<Overview> {
       approval: j.status === "awaiting_approval"
         ? approvalOf(j.estimate?.approval) : undefined,
       held: held(j, providers),
+      spend: spendOf(attempts.get(j.id) ?? [], providers),
     };
   });
   // Order of execution: the most recently started project first.

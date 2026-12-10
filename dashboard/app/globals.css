@@ -119,6 +119,11 @@ main { max-width: 1240px; margin: 0 auto; padding: 28px 24px 60px; }
 /* Running with no progress printed by the job: moving stripes say "alive", never a percentage. */
 .fill.active { inset: 0; width: 100%; background: repeating-linear-gradient(115deg, color-mix(in srgb, var(--c) 55%, transparent) 0 10px, color-mix(in srgb, var(--c) 18%, transparent) 10px 20px); background-size: 200% 100%; animation: stripes 1.6s linear infinite; }
 @keyframes stripes { from { background-position: 0 0; } to { background-position: -44px 0; } }
+/* Waiting in line or for an OK: a soft light glides back and forth, so the job looks alive but not running. */
+.bar.waiting::after { content: ""; position: absolute; top: 0; bottom: 0; width: 28%; border-radius: 99px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--c) 55%, transparent), transparent);
+  animation: queue-glide 2.2s ease-in-out infinite alternate; }
+@keyframes queue-glide { from { left: -28%; } to { left: 100%; } }
 @keyframes shine { from { transform: translateX(-100%);} to { transform: translateX(100%);} }
 .legend { display: flex; gap: 16px; margin-top: 10px; font-size: 12px; color: var(--muted); flex-wrap: wrap; align-items: center; }
 .legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
@@ -286,3 +291,5 @@ code.cmd { display: block; font: 12px var(--mono); padding: 8px 10px; background
   .paid-choice > :nth-child(5) { grid-area: total; } .paid-choice > :nth-child(6) { grid-area: go; width: 100%; }
   .paid-choice.head { display: none; }
 }
+.status-cell { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.spend { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }

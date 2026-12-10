@@ -91,7 +91,7 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
               <b>{d.count ?? `${Math.round(d.progress * 100)}% done`}</b>
               <span className="mono muted">{Math.round(d.progress * 100)}%{d.statusKey === "running" && d.timeLeft !== "—" ? ` · ~${d.timeLeft} left` : ""}</span>
             </div>
-            <div className="bar" style={{ height: 12 }}>
+            <div className={`bar${["wait", "need"].includes(d.statusKey) ? ` waiting s-${d.statusKey}` : ""}`} style={{ height: 12 }}>
               <div className={`fill ${d.statusKey === "running" ? "shine" : ""} s-${d.statusKey}`} style={{ width: `${Math.round(d.progress * 100)}%`, background: "var(--c)" }} />
             </div>
             {d.pace && <small className="muted">{d.pace} at the current pace</small>}

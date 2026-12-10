@@ -6,6 +6,7 @@ import { play } from "@/components/sound";
 import { jobAction, usePoll } from "@/components/usePoll";
 import { StopButton } from "@/components/StopButton";
 import { ChooseMachine } from "@/components/PaidChoices";
+import { LiveSpend } from "@/components/LiveSpend";
 import { ago, money } from "@/lib/labels";
 import type { Overview } from "@/lib/data";
 
@@ -120,12 +121,14 @@ export default function Home() {
                   </div>
                 </>)}
               </div>
-              <div className="bar" title={p.silent ? `Active. ${p.step ?? "This job does not report its progress."}` : undefined}>{p.silent
+              <div className={`bar${["wait", "need"].includes(p.statusKey) ? ` waiting s-${p.statusKey}` : ""}`} title={p.silent ? `Active. ${p.step ?? "This job does not report its progress."}` : undefined}>{p.silent
                 ? <div className={`fill active s-${p.statusKey}`} />
                 : <div className={`fill ${p.statusKey === "running" ? "shine" : ""} s-${p.statusKey}`} style={{ width: `${Math.round(p.progress * 100)}%`, background: "var(--c)" }} />}</div>
-              <div><span className={`pill s-${p.statusKey} ${p.statusKey === "running" ? "running" : ""}`}>{p.statusLabel}</span></div>
+              <div className="status-cell"><span className={`pill s-${p.statusKey} ${p.statusKey === "running" ? "running" : ""}`}>{p.statusLabel}</span>
+                {p.spend && <LiveSpend spend={p.spend} />}</div>
               <div className="eta">
-                {p.count && <span className="count">{p.count}</span>}
+                {p.count && <span className="count">{p.count}{p.statusKey !== "done" && !p.silent ? ` · ${Math.round(p.progress * 100)}%` : ""}</span>}
+                {!p.count && !p.silent && p.progress > 0 && p.statusKey !== "done" && <span className="count">{Math.round(p.progress * 100)}% done</span>}
                 {!p.count && p.step && <span className="count" title="The step the job is on now. Not the progress of the whole job.">{p.step}</span>}
                 {p.eta && <span className="left">{p.eta}</span>}
                 <span className="dates" title="Started → finished, in your local time">{runDates(p.startedAt, p.finishedAt)}</span>
