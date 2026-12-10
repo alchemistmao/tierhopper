@@ -6,6 +6,7 @@ from tierhopper import discovery
 
 GOOD = {"name": "NovaGPU", "url": "https://novagpu.example/pricing", "summary": "$20 free credit monthly",
         "credit_type": "monthly_usd", "credit_amount": 20, "gpu_types": ["T4"], "free_credit_today": "yes",
+        "credit_amount_published": "yes",
         "open_to_anyone": "yes", "nvidia_gpu": "yes", "runs_batch_jobs": "yes", "official_api": "yes",
         "headless_jobs": "yes", "api_docs_url": "https://novagpu.example/docs", "tos_allows_automation": "yes",
         "requires_phone": True, "requires_card": False,
@@ -18,8 +19,8 @@ GOOD = {"name": "NovaGPU", "url": "https://novagpu.example/pricing", "summary": 
 def test_only_fully_confirmed_offers_are_usable():
     known = {"modal", "kaggle"}
     assert discovery.judge(GOOD, known).status == "qualified"
-    for key in ("free_credit_today", "open_to_anyone", "nvidia_gpu", "runs_batch_jobs", "official_api",
-                "headless_jobs", "tos_allows_automation"):
+    for key in ("free_credit_today", "credit_amount_published", "open_to_anyone", "nvidia_gpu",
+                "runs_batch_jobs", "official_api", "headless_jobs", "tos_allows_automation"):
         assert discovery.judge({**GOOD, key: "no"}, known).status == "rejected", key
         assert discovery.judge({**GOOD, key: "unknown"}, known).status == "unverified", key
     assert discovery.judge({**GOOD, "community_verdict": "problems"}, known).status == "rejected"

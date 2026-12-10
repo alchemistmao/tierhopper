@@ -53,7 +53,7 @@ export default async function Providers() {
 
       <div className="h" style={{ margin: "28px 0 6px" }}>More free GPUs you can use</div>
       <p className="muted" style={{ marginTop: 0 }}>
-        Checked every Monday: free credit confirmed today on the provider&apos;s own page, open to anyone, NVIDIA GPUs,
+        Checked every Monday: free credit confirmed today on the provider&apos;s own page, with the amount published, open to anyone, NVIDIA GPUs,
         jobs start through an official API, the terms allow it, and people report using it. Only those that pass are listed.
       </p>
       {!found.length && <p className="muted">None right now.</p>}

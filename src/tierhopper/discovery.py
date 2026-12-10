@@ -4,6 +4,7 @@ Claude researches with the server-side web search/fetch tools and reports each c
 strict `report_offer` tool. The model only *reports*; whether an offer is usable is decided here in code,
 and only usable offers are ever shown. An offer is usable only when ALL of this was confirmed:
   - free GPU credit exists today, read on the provider's own page (not expired, not a rumour);
+  - that page states how much: an amount in money or GPU-hours. Without it the balance cannot be followed;
   - any individual developer can get it (no student e-mail, country, event coupon, invite or sales gate);
   - the GPUs are NVIDIA (jobs are CUDA: PyTorch, vLLM);
   - an arbitrary script or container can run for an hour or more (not a demo endpoint or minutes a day);
@@ -47,23 +48,26 @@ investigation, not a list of leads.
 For every candidate, find out, and answer each field "yes" or "no" from what you read:
 1. free_credit_today: the provider's own pricing/billing/docs page says, today, that free GPU credit or
    free GPU time is given without paying. Expired promotions and third-party claims do not count.
-2. open_to_anyone: any individual developer, anywhere, can get it by signing up. "no" if it needs a
+2. credit_amount_published: the provider's own page states HOW MUCH is free, as an amount of money or
+   GPU-hours (per month, week or once). "no" when it only says "free credits" without the amount, when
+   the amount is shown only inside the account, or when it comes only from third parties.
+3. open_to_anyone: any individual developer, anywhere, can get it by signing up. "no" if it needs a
    student/.edu e-mail, a given country, a hackathon or event coupon, an invite, a startup/sales approval,
    points earned in a program, or a manual application that may be refused.
-3. nvidia_gpu: the free credit runs on NVIDIA GPUs (CUDA). AMD/ROCm, TPU-only or CPU-only is "no".
-4. runs_batch_jobs: the free credit can run an arbitrary script or container for at least one hour.
+4. nvidia_gpu: the free credit runs on NVIDIA GPUs (CUDA). AMD/ROCm, TPU-only or CPU-only is "no".
+5. runs_batch_jobs: the free credit can run an arbitrary script or container for at least one hour.
    "no" for demo endpoints, fixed model APIs, notebooks that only run in a browser tab, or quotas of
    minutes per day.
-5. official_api and headless_jobs: the provider's own API/SDK/CLI documentation shows how to start such a
+6. official_api and headless_jobs: the provider's own API/SDK/CLI documentation shows how to start such a
    job without a browser. Open the docs.
-6. tos_allows_automation: read the terms. "no" if they forbid scripted or automated use.
-7. Community: search Reddit, Hacker News, GitHub issues/discussions, forums and blogs for what people say
+7. tos_allows_automation: read the terms. "no" if they forbid scripted or automated use.
+8. Community: search Reddit, Hacker News, GitHub issues/discussions, forums and blogs for what people say
    about this free credit. Put in `community_reports` the independent posts you actually read (not the
    provider's own site), newest first, with their date and what they say. `community_verdict` is "works"
    when recent reports (about the last 12 months) say people got the credit and used it, "problems" when
    recent reports say the credit is gone, is not granted, accounts get banned, or GPUs are never
    available, and "none_found" when you found no independent report.
-8. requires_phone, requires_card: what sign-up asks for.
+9. requires_phone, requires_card: what sign-up asks for.
 
 Say "unknown" only when a page could not be reached at all, and then say which in `problems`. A field you
 did not check is not "yes". Put every URL you read in `evidence_urls`. `confidence` (0-1) is how sure you
@@ -96,6 +100,7 @@ REPORT_TOOL = {
             "credit_amount": {"type": "number", "description": "USD or GPU-hours per period; 0 if unknown"},
             "gpu_types": {"type": "array", "items": {"type": "string"}},
             "free_credit_today": TRI,
+            "credit_amount_published": TRI,
             "open_to_anyone": TRI,
             "nvidia_gpu": TRI,
             "runs_batch_jobs": TRI,
@@ -115,6 +120,7 @@ REPORT_TOOL = {
             "evidence_urls": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["name", "url", "summary", "credit_type", "credit_amount", "gpu_types", "free_credit_today",
+                     "credit_amount_published",
                      "open_to_anyone", "nvidia_gpu", "runs_batch_jobs", "official_api", "headless_jobs",
                      "api_docs_url", "tos_allows_automation", "requires_phone", "requires_card",
                      "community_reports", "community_verdict", "problems", "confidence", "evidence_urls"],
@@ -125,6 +131,7 @@ REPORT_TOOL = {
 # Each check, in the order they are tried, with the reason recorded when it fails.
 CHECKS = [
     ("free_credit_today", "no free GPU credit confirmed on the provider's own page"),
+    ("credit_amount_published", "the provider does not publish how much credit is free"),
     ("open_to_anyone", "not open to any individual (student, country, event, invite or approval only)"),
     ("nvidia_gpu", "no NVIDIA GPUs on the free credit"),
     ("runs_batch_jobs", "the free credit cannot run a batch job of an hour or more"),
