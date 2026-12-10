@@ -25,6 +25,7 @@ from tierhopper.adapters.base import (
     CreditReading,
     ValidationResult,
     apt_step,
+    pip_step,
 )
 from tierhopper.models import AttemptStatus, CreditSource, CreditUnit, Provider
 from tierhopper.redact import redact
@@ -159,8 +160,7 @@ class LightningAdapter:
         ]
         if apt_step(plan.spec.apt):
             steps.append(apt_step(plan.spec.apt))
-        if plan.spec.requirements:
-            steps.append(f"pip install -q -r {shlex.quote(plan.spec.requirements)}")
+        steps.append(pip_step(plan.spec.requirements))
         steps.append(f"python {RUNNER_FILE}")
         env = {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config)}
         # Lightning refuses (403) a machine the account's plan may not start, while smaller ones are allowed

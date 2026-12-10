@@ -470,3 +470,28 @@ def test_a_running_machine_shows_as_running_even_if_another_pass_wrote_waiting(t
     store.update_job(job)
     th.tick()
     assert store.get_job(job_id).status == "running" and vast.submitted == 1
+
+
+def test_a_paid_machine_that_goes_offline_is_destroyed_not_left_billing(tmp_path, monkeypatch):
+    vast = FakeAdapter("vast", [AttemptStatus.LOST], resets_in_days=30)  # Vast says "instance offline"
+    vast.terminates_on_exit = False
+    destroyed = []
+    vast.cancel = destroyed.append
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    th.approve(th.submit_job(EXAMPLE)["job_id"])
+    th.tick()
+    assert len(destroyed) == 1
+
+
+def test_every_provider_upgrades_what_old_images_ship_after_the_job_requirements():
+    import inspect
+
+    from tierhopper.adapters import kaggle_adapter, lightning_adapter, runpod_adapter, vast_adapter
+    from tierhopper.adapters.base import pip_step
+
+    step = pip_step("requirements.txt")
+    assert step.index("-r requirements.txt") < step.index("brotli>=1.2")  # the job cannot downgrade it again
+    assert "brotli>=1.2" in pip_step(None)
+    for module in (lightning_adapter, runpod_adapter, vast_adapter):
+        assert "pip_step(" in inspect.getsource(module), module.__name__
+    assert "brotli>=1.2" in kaggle_adapter._RUNNER

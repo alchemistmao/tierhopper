@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import shlex
 import tarfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -98,6 +99,18 @@ class ProviderAdapter(Protocol):
     def fetch_outputs(self, ref: dict[str, Any], dest: Path) -> list[Path]: ...
     def cancel(self, ref: dict[str, Any]) -> None: ...
     def max_session(self, provider: Provider) -> timedelta | None: ...
+
+
+# Packages the provider's own image ships too old for today's libraries, upgraded after the job's requirements.
+# brotli: huggingface_hub downloads through httpx2, which calls brotli with an argument only brotli 1.2+ has
+# (older images fail every model download with "process() takes no keyword arguments").
+ENV_FIXES = ["brotli>=1.2"]
+
+
+def pip_step(requirements: str | None) -> str:
+    """Shell step that installs the job's requirements, then ENV_FIXES (so they are not downgraded again)."""
+    fixes = "pip install -q -U " + " ".join(f"'{p}'" for p in ENV_FIXES)
+    return f"pip install -q -r {shlex.quote(requirements)} && {fixes}" if requirements else fixes
 
 
 def apt_step(packages: list[str]) -> str | None:

@@ -25,6 +25,7 @@ from tierhopper.adapters.base import (
     CreditReading,
     ValidationResult,
     apt_step,
+    pip_step,
 )
 from tierhopper.adapters.lightning_adapter import SYSTEM_TOOLS
 from tierhopper.models import AttemptStatus, CreditSource, CreditUnit, Provider
@@ -107,8 +108,7 @@ class RunPodAdapter:
                  "mkdir -p /job && tar xzf /tmp/pkg.tgz -C /job && cd /job"]
         if apt_step(plan.spec.apt):
             steps.append(apt_step(plan.spec.apt))
-        if plan.spec.requirements:
-            steps.append(f"pip install -q -r {shlex.quote(plan.spec.requirements)}")
+        steps.append(pip_step(plan.spec.requirements))
         steps.append(f"python {RUNNER_FILE}")
         script = " && ".join(steps) + "; echo '[tierhopper] runner finished'; sleep infinity"
         body = {

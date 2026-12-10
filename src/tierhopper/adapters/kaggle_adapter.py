@@ -21,6 +21,7 @@ from typing import Any
 
 from tierhopper import credentials
 from tierhopper.adapters.base import (
+    ENV_FIXES,
     AdapterError,
     AttemptPlan,
     AttemptState,
@@ -52,6 +53,7 @@ PACKAGE = "{package}"
 PACKAGE_URL = {package_url}
 COMMAND = {command}
 REQUIREMENTS = {requirements}
+ENV_FIXES = __ENV_FIXES__
 APT = {apt}
 OUTPUTS = {outputs}
 RUNNER_CONFIG = {runner_config}
@@ -71,6 +73,7 @@ if APT:  # system tools the job asked for (`apt:` in tierhopper.yaml)
     subprocess.run(APT, shell=True, check=True)
 if REQUIREMENTS:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(work / REQUIREMENTS)], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *ENV_FIXES], check=True)
 started = time.time()
 env = {{**os.environ, "TH_RUNNER_CONFIG": RUNNER_CONFIG}}
 code = subprocess.run(COMMAND, shell=True, cwd=work, env=env).returncode
@@ -86,6 +89,7 @@ for rel in OUTPUTS:
 Path("/kaggle/working/tierhopper.json").write_text(json.dumps({{"exit_code": code, "seconds": time.time() - started}}))
 sys.exit(code)
 '''
+_RUNNER = _RUNNER.replace("__ENV_FIXES__", repr(ENV_FIXES))  # baked in: not a per-job value
 
 
 def _api():

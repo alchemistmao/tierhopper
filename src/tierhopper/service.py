@@ -1231,7 +1231,15 @@ class TierHopper:
             self._event(job, "attempt_" + state.status.value, attempt=attempt)
             return
 
-        # Terminal. A reason reported by the runner (heartbeat) wins over the provider's view.
+        # Terminal. A machine that bills until destroyed is destroyed now, whatever happened: "offline" or
+        # "lost" can come back and keep billing with nobody watching it.
+        if not getattr(adapter, "terminates_on_exit", True) and state.status != AttemptStatus.SUCCEEDED:
+            try:
+                adapter.cancel(attempt.external_ref)
+            except Exception as e:  # noqa: BLE001 - never block the ending; the next pass tries again
+                self._event(job, "stop_failed", attempt=attempt, error=redact(str(e))[:300])
+                return
+        # A reason reported by the runner (heartbeat) wins over the provider's view.
         # "error" said by the runner itself means the machine worked and the program on it failed: that is the
         # job's code or the environment TierHopper built, never the provider. Exact: the runner's own word.
         program_error = attempt.end_reason == EndReason.ERROR or bool(
