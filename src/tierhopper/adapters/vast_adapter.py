@@ -68,6 +68,9 @@ def _call(method: str, path: str, body: dict | None = None) -> Any:
     return json.loads(raw) if raw else None
 
 
+MAX_LOOKUP_USD = 100.0  # no real limit: only to look prices up, never to rent
+
+
 def offers(gpu_type: str, count: int, disk: int, max_usd_per_hour: float) -> list[dict]:
     """The cheapest on-demand offers for the GPU, never above the price the owner approved."""
     names, min_ram = GPUS[gpu_type]
@@ -125,6 +128,13 @@ class VastAdapter:
         if value is None:
             raise AdapterError("Vast.ai did not report a balance")
         return float(value)
+
+    def market_price(self, gpu_type: str, count: int, disk_gb_needed: int | None) -> float | None:
+        """What one GPU of this type rents for right now (the cheapest machine we would rent), or None."""
+        if gpu_type not in GPUS:
+            return None
+        found = offers(gpu_type, count, disk_gb(disk_gb_needed), MAX_LOOKUP_USD)
+        return round(found[0]["dph_total"] / count, 3) if found else None
 
     def credit_remaining(self, provider: Provider, used_usd: float = 0.0) -> CreditReading:
         cap_left = max(provider.spend_cap_usd - used_usd, 0.0)

@@ -92,6 +92,9 @@ PACKAGE_KEEP = timedelta(days=7)   # a finished job's code package is removed fr
 CLAIM_TTL = timedelta(minutes=20)  # a provider may take minutes to build an image before the job is submitted
 MAX_ERRORS = 2
 PAID_OPTIONS = 3  # the cheapest paid choices shown to the owner when asking to pay
+# How long an approved paid machine may stay unavailable before the owner is asked again, with today's prices.
+CHOICE_TTL = timedelta(minutes=10)
+PRICE_TTL = timedelta(minutes=1)  # a marketplace price read is reused this long
 APPROVAL_GPU_HOURS = 12.0  # ask before a job estimated above this many GPU-hours (env override)
 CREDIT_WORDS = ("quota", "credit", "billing", "payment method", "insufficient funds", "spend limit")
 
@@ -161,6 +164,7 @@ class TierHopper:
         self.packages_dir = packages_dir
         self.blobs: Blobs | None = default_blobs() if blobs == "auto" else blobs  # type: ignore[assignment]
         self._adapters: dict[str, ProviderAdapter] = {}
+        self._prices: dict[tuple, tuple[datetime, float | None]] = {}
         if sync:
             sync_registry(store)
 
@@ -476,7 +480,8 @@ class TierHopper:
         job.estimate["approval"] = {**request, "approved_at": now().isoformat(), "channel": channel,
                                     **({"chosen": index} if choices else {})}
         if choices:  # the run goes exactly where the owner chose, never to another paid machine
-            job.spec["_paid_choice"] = {"provider": choices[index]["provider"], "gpu": choices[index]["gpu"]}
+            job.spec["_paid_choice"] = {"provider": choices[index]["provider"], "gpu": choices[index]["gpu"],
+                                        "usd_per_hour": choices[index].get("usd_per_hour")}
         if paid or allow_paid:
             job.spec["_allow_paid"] = True
         job.status = JobStatus.QUEUED
@@ -672,12 +677,15 @@ class TierHopper:
                 failures[self.store.get_provider(a.provider_id).name] = (
                     NO_GPU_IN_TIME if (a.message or "").startswith(NO_GPU_PREFIX) else WHY.get(a.end_reason, "stopped"))
         choice = job.spec.get("_paid_choice") if allow_paid else None
+        choice_failed = False
         for cand in candidates:
             paid = cand.provider.kind == ProviderKind.PAID
             if paid and choice:  # only the provider and GPU the owner chose
                 gpu = next((g for g in [cand.gpu, *cand.options] if g.type == choice["gpu"]), None)
                 if cand.provider.id != choice["provider"] or gpu is None:
                     continue
+                if choice.get("usd_per_hour"):  # the price the owner approved, not today's catalog price
+                    gpu = gpu.model_copy(update={"usd_per_hour": choice["usd_per_hour"]})
                 cand = dataclasses.replace(cand, gpu=gpu)
             if paid:  # the monthly cap holds at every dispatch, not only when asking
                 cost, spent = self._paid_cost(job, shard, cand), self.month_spent_usd(cand.provider.id)
@@ -710,6 +718,7 @@ class TierHopper:
                 self._release_claim(attempt)
                 exclude.add(cand.provider.id)
                 failures[cand.provider.name] = "could not start the job"
+                choice_failed = choice_failed or (paid and bool(choice))
                 self._event(job, "submit_failed", provider=cand.provider.id, error=str(e)[:500])
                 with contextlib.suppress(Exception):  # a broken login should not wait for the morning check
                     self.check_providers([cand.provider.id], retry_after_s=5)
@@ -731,6 +740,15 @@ class TierHopper:
             self._event(job, "attempt_started", attempt=attempt, provider=cand.provider.id, gpu=attempt.gpu_type,
                         resume=shard.checkpoint_key is not None)
             return attempt
+        if any(not a.status.terminal for a in self.store.list_attempts(shard.id)):
+            return None  # another process started this part meanwhile: never mark it waiting
+        # The machine the owner approved is no longer for rent at that price: ask again with today's prices
+        # instead of waiting for it forever.
+        if choice_failed and self._choice_gone(job):
+            gone = self.store.get_provider(choice["provider"])
+            if self._ask_for_paid(job, shard, spec, providers, credits, exclude - {gone.id},
+                                  {k: v for k, v in failures.items() if k != gone.name}):
+                return None
         if not allow_paid and self._ask_for_paid(job, shard, spec, providers, credits, exclude, failures):
             return None
         shard.status = JobStatus.QUEUED
@@ -758,6 +776,38 @@ class TierHopper:
         attempt.message = "not started: withdrawn"
         self.store.finish_attempt(attempt)
 
+    def _choice_gone(self, job: Job) -> bool:
+        """The approved paid machine has been unavailable for CHOICE_TTL: withdraw the approval (nothing ran,
+        nothing was spent) so the owner chooses again."""
+        approval = job.estimate.get("approval") or {}
+        approved = approval.get("approved_at")
+        if not approved or now() - datetime.fromisoformat(approved) < CHOICE_TTL:
+            return False
+        gone = job.spec.pop("_paid_choice", None)
+        job.spec["_allow_paid"] = False
+        job.estimate["approval"] = {}
+        self.store.update_job(job)
+        self._event(job, "choice_gone", choice=gone)
+        return True
+
+    def _live_gpu(self, provider: Provider, gpu: GpuOffer, spec: JobSpec) -> GpuOffer | None:
+        """On a marketplace (Vast.ai) the GPU at the price it rents for now; None when none is for rent.
+        Providers with fixed prices keep their catalog price."""
+        probe = getattr(self.adapter(provider), "market_price", None)
+        if probe is None:
+            return gpu
+        key = (provider.id, gpu.type, spec.gpu.count, spec.disk_gb)
+        seen = self._prices.get(key)
+        if seen and now() - seen[0] < PRICE_TTL:
+            price = seen[1]
+        else:
+            try:
+                price = probe(gpu.type, spec.gpu.count, spec.disk_gb)
+            except Exception:  # noqa: BLE001 - no answer: the catalog price, as before
+                return gpu
+            self._prices[key] = (now(), price)
+        return None if price is None else gpu.model_copy(update={"usd_per_hour": price})
+
     def _ask_for_paid(self, job: Job, shard: Shard, spec: JobSpec, providers: list[Provider],
                       credits: dict, exclude: set[str], failures: dict[str, str] | None = None) -> bool:
         """No free provider can take the shard: ask to continue on a paid one (never automatic)."""
@@ -779,7 +829,10 @@ class TierHopper:
         options = []
         for cand in paid:  # every provider and GPU that can run it, within each provider's monthly cap
             spent = self.month_spent_usd(cand.provider.id)
-            for gpu in cand.options or [cand.gpu]:
+            for listed in cand.options or [cand.gpu]:
+                gpu = self._live_gpu(cand.provider, listed, spec)
+                if gpu is None:
+                    continue  # none for rent right now: never offer what cannot start
                 option = self._paid_estimate(job, shard, cand.provider, gpu)
                 if spent + option["usd"] <= cand.provider.spend_cap_usd:
                     options.append(option)
@@ -1162,6 +1215,14 @@ class TierHopper:
                 else:
                     state = AttemptState(AttemptStatus.FAILED,
                                          message="stopped after exceeding its time budget" if overdue else None)
+        if not state.status.terminal and shard.status != JobStatus.RUNNING:
+            # A machine is working on this part: show it so even if another process wrote "waiting" meanwhile.
+            shard.status = JobStatus.RUNNING
+            self.store.update_shard(shard)
+            fresh_job = self.store.get_job(job.id)
+            if fresh_job.status == JobStatus.QUEUED:
+                fresh_job.status, fresh_job.started_at = JobStatus.RUNNING, fresh_job.started_at or now()
+                self.store.update_job(fresh_job)
         if state.status == attempt.status:
             return
         if not state.status.terminal:

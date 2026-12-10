@@ -418,3 +418,55 @@ def test_whatsapp_lists_the_paid_choices():
     assert text == "Vast.ai · A40 · about 30 min · about $0.24"
     assert "up to 2.0 h" in option_text({"provider": "vast", "gpu": "L4", "hours": 2, "usd": 0.56,
                                          "upper_bound": True})
+
+
+def _vast_only(tmp_path, monkeypatch, vast):
+    import tierhopper.routing as routing
+
+    monkeypatch.setattr(routing, "IMPLEMENTED", routing.IMPLEMENTED | {"vast"})
+    modal = FakeAdapter("modal", [], resets_in_days=1, fail_submit=True)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=5, fail_submit=True)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
+    th.adapter_factory = {"modal": modal, "kaggle": kaggle, "vast": vast}.__getitem__
+    p = store.get_provider("vast")
+    store.upsert_provider(p.model_copy(update={"status": ProviderStatus.ACTIVE}))
+    return th, store
+
+
+def test_a_marketplace_is_offered_at_todays_price_and_an_approved_machine_that_is_gone_is_asked_again(
+        tmp_path, monkeypatch):
+    import tierhopper.service as service
+
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    vast.market_price = lambda gpu, count, disk: {"A40": 0.5}.get(gpu)  # only an A40 is for rent today
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    options = store.get_job(job_id).estimate["approval"]["paid"]["options"]
+    assert [(o["gpu"], o["usd_per_hour"]) for o in options] == [("A40", 0.5)]  # never a GPU that is not for rent
+
+    vast.fail_submit = True  # rented by someone else between the approval and the start
+    th.approve(job_id)
+    job = store.get_job(job_id)
+    assert job.status == "queued" and job.spec["_paid_choice"]["usd_per_hour"] == 0.5
+    th.tick()
+    assert store.get_job(job_id).status == "queued"  # a short gap: keep trying the approved machine
+    monkeypatch.setattr(service, "CHOICE_TTL", timedelta(0))
+    th.tick()
+    job = store.get_job(job_id)
+    assert job.status == "awaiting_approval" and "_paid_choice" not in job.spec and not job.spec["_allow_paid"]
+    assert vast.submitted == 0  # nothing ran, nothing was spent
+
+
+def test_a_running_machine_shows_as_running_even_if_another_pass_wrote_waiting(tmp_path, monkeypatch):
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    th.approve(job_id)
+    job = store.get_job(job_id)
+    assert job.status == "running"
+    shard = store.list_shards(job_id)[0]
+    shard.status = job.status = "queued"  # a second scheduler that lost the race wrote "waiting"
+    store.update_shard(shard)
+    store.update_job(job)
+    th.tick()
+    assert store.get_job(job_id).status == "running" and vast.submitted == 1
