@@ -71,6 +71,11 @@ function approvalOf(a: any): Approval {
 /** A job whose program ended with an error: kept where it was, to be sent again to the same provider. */
 export type Held = { provider: string; lastLine: string };
 
+export type ProviderUse = {
+  id: string; name: string; paid: boolean; color: string;
+  hoursMonth: number; hoursTotal: number; spentMonth: number; savedMonth: number; runsMonth: number;
+};
+
 export type Overview = {
   progress: number | null;  // of the jobs running now that report progress; null when there is none
   measuredJobs: number;  // how many jobs that is
@@ -86,6 +91,8 @@ export type Overview = {
   credits: { id: string; name: string; left: string; pct: number; note: string; color: string; paid: boolean; down: boolean; estimated: boolean }[];
   milestones: { label: string; hit: boolean }[];
   gpuHoursMonth: number;
+  /** GPU time and money per provider, this month and since the first job. */
+  byProvider: ProviderUse[];
   /** Where each running project really is; `from` is set only for a few minutes after a real switch. */
   moves: { job: string; name: string; to: string; from: string | null }[];
 };
@@ -358,6 +365,25 @@ export async function overview(): Promise<Overview> {
   const gpuHoursMonth = monthAttempts.reduce((s, a) => s + Number(a.gpu_seconds || 0), 0) / 3600;
   const savedTotal = allAttempts.reduce((s, a) => s + savedOn(a), 0);
   const gpuHoursTotal = allAttempts.reduce((s, a) => s + Number(a.gpu_seconds || 0), 0) / 3600;
+  const use = new Map<string, ProviderUse>();
+  const entry = (id: string): ProviderUse => {
+    const p = providers.get(id);
+    if (!use.has(id)) {
+      use.set(id, { id, name: p?.name ?? id, paid: p?.kind === "paid", color: PROVIDER_COLOR[id] ?? "var(--line-2)",
+        hoursMonth: 0, hoursTotal: 0, spentMonth: 0, savedMonth: 0, runsMonth: 0 });
+    }
+    return use.get(id)!;
+  };
+  for (const a of allAttempts) entry(a.provider_id).hoursTotal += Number(a.gpu_seconds || 0) / 3600;
+  for (const a of monthAttempts) {
+    const u = entry(a.provider_id);
+    u.hoursMonth += Number(a.gpu_seconds || 0) / 3600;
+    u.spentMonth += Number(a.cost_usd || 0);
+    u.savedMonth += savedOn(a);
+    if (Number(a.gpu_seconds || 0) > 0) u.runsMonth += 1;
+  }
+  const byProvider = [...use.values()].filter((u) => u.hoursTotal > 0)
+    .sort((x, y) => y.hoursMonth - x.hoursMonth || y.hoursTotal - x.hoursTotal);
   const savedSince = allAttempts.length
     ? new Date(allAttempts[0].started_at).toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
     : "";
@@ -413,7 +439,7 @@ export async function overview(): Promise<Overview> {
   return {
     progress,
     measuredJobs: measured.length, timeLeft: timeLeft > 0 ? duration(timeLeft) : "—", spentMonth, savedMonth, streakDays, counts, projects: rows,
-    credits: creditRows, milestones, gpuHoursMonth, moves, savedTotal, gpuHoursTotal, savedSince,
+    credits: creditRows, milestones, gpuHoursMonth, byProvider, moves, savedTotal, gpuHoursTotal, savedSince,
   };
 }
 

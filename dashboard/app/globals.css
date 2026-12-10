@@ -293,3 +293,12 @@ code.cmd { display: block; font: 12px var(--mono); padding: 8px 10px; background
 }
 .status-cell { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .spend { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+table.use { width: 100%; border-collapse: collapse; margin: 10px 0 10px; font-size: 13px; }
+table.use th { text-align: right; font-weight: 500; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; padding: 0 0 6px; }
+table.use th:first-child, table.use td:first-child { text-align: left; }
+table.use td { text-align: right; padding: 8px 0; border-top: 1px solid var(--line); vertical-align: top; }
+table.use td + td, table.use th + th { padding-left: 10px; }
+table.use td:first-child i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; }
+table.use td:first-child small { display: block; color: var(--muted); font-size: 11.5px; margin: 2px 0 0 15px; }
+table.use td.save { color: var(--done); }
+table.use tfoot td { font-weight: 600; border-top: 1px solid var(--line-2); }

@@ -77,6 +77,7 @@ export default function Home() {
               : <div className="big">{!data ? "–" : c.running ? "Running" : "Nothing running"}</div>}
           </div>
           <div className="stats">
+            <div className="stat"><b>{(data?.gpuHoursMonth ?? 0).toFixed(1)} h</b><small>GPU time this month</small></div>
             <div className="stat"><b>{data?.timeLeft ?? "—"}</b><small>time left</small></div>
             <div className="stat"><b>{money(data?.spentMonth)}</b><small>spent this month</small></div>
             <div className="stat save"><b>{money(data?.savedMonth)}</b><small>saved vs. market</small></div>
@@ -162,6 +163,30 @@ export default function Home() {
             <div className="saving-big mono">{money(data?.savedTotal)}</div>
             <small className="muted">since {data?.savedSince || "the first job"} vs. on-demand GPU prices · {(data?.gpuHoursTotal ?? 0).toFixed(1)} GPU-hours</small>
           </section>
+          {!!data?.byProvider.length && (
+            <section className="card">
+              <div className="h">GPU time by provider</div>
+              <table className="use">
+                <thead>
+                  <tr><th>Provider</th><th title="GPU time this month">Month</th><th title="GPU time since the first job">All time</th><th title="Paid: money spent this month. Free: what that time would cost at on-demand prices.">Value</th></tr>
+                </thead>
+                <tbody>
+                  {data.byProvider.map((u) => (
+                    <tr key={u.id}>
+                      <td><i style={{ background: u.color }} />{u.name}<small>{u.paid ? "paid" : "free"} · {u.runsMonth} run{u.runsMonth === 1 ? "" : "s"}</small></td>
+                      <td className="mono">{u.hoursMonth.toFixed(1)} h</td>
+                      <td className="mono">{u.hoursTotal.toFixed(1)} h</td>
+                      <td className={`mono ${u.paid ? "" : "save"}`}>{u.paid ? money(u.spentMonth) : `+${money(u.savedMonth)}`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr><td>Total</td><td className="mono">{data.gpuHoursMonth.toFixed(1)} h</td><td className="mono">{data.gpuHoursTotal.toFixed(1)} h</td><td /></tr>
+                </tfoot>
+              </table>
+              <small className="muted">Hours are GPU time on the provider&apos;s machines, counted live while a job runs. Month and Value cover this month. Value: money spent on paid providers; on free ones (+), what the same time would cost at on-demand prices.</small>
+            </section>
+          )}
         </aside>
       </div>
     </Shell>
