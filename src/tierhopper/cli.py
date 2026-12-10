@@ -29,7 +29,8 @@ CONTROL_SECRETS = [("supabase", "url"), ("supabase", "secret_key"), ("dashboard"
                    ("r2", "account_id"), ("r2", "access_key_id"),
                    ("r2", "secret_access_key"), ("r2", "bucket"), ("kaggle", "api_token"),
                    ("lightning", "service_key"), ("lightning", "teamspace"),
-                   ("runpod", "api_key"), ("anthropic", "api_key"), ("callmebot", "phone"), ("callmebot", "apikey"),
+                   ("runpod", "api_key"), ("vast", "api_key"), ("anthropic", "api_key"),
+                   ("callmebot", "phone"), ("callmebot", "apikey"),
                    ("control", "ingest_secret"), ("control", "ingest_url"), ("control", "action_secret"),
                    ("control", "action_url"), ("control", "dashboard_secret"), ("control", "vapid_private"),
                    ("control", "vapid_public")]
@@ -47,7 +48,7 @@ def _root(version: bool = typer.Option(False, "--version", help="Show the versio
         raise typer.Exit
 
 
-NEEDS_STORAGE = {"lightning", "runpod"}  # these download the job package by URL, so they need R2
+NEEDS_STORAGE = {"lightning", "runpod", "vast"}  # these download the job package by URL, so they need R2
 
 
 def _service():
@@ -205,7 +206,7 @@ def discover(dry_run: bool = typer.Option(False, "--dry-run", help="Research and
 
 
 @app.command()
-def connect(provider_id: str = typer.Argument(..., help="kaggle | modal | lightning | runpod")) -> None:
+def connect(provider_id: str = typer.Argument(..., help="kaggle | modal | lightning | runpod | vast")) -> None:
     """Connect a provider: official login or pasted key → Keychain → validation → GPU smoke test → active."""
     _connect(_service(), provider_id)
 
@@ -259,15 +260,16 @@ def _connect(th, provider_id: str) -> None:
         if not la.import_login_credentials():
             _fail("Lightning login not found; run `lightning login` first")
         credentials.set_secret("lightning", "teamspace", la.discover_teamspace())
-    elif provider_id == "runpod":
-        if not credentials.has_secret("runpod", "api_key"):
+    elif provider_id in ("runpod", "vast"):
+        if not credentials.has_secret(provider_id, "api_key"):
             typer.echo(f"Create an API key at {provider.api_key_url}")
             webbrowser.open(provider.api_key_url or "")
             pasted_now = True
-            credentials.set_secret("runpod", "api_key", typer.prompt("RunPod API key", hide_input=True).strip())
-        typer.echo("RunPod is paid: the GPU test costs about US$ 0.05 (a few minutes on the cheapest GPU).")
+            credentials.set_secret(provider_id, "api_key",
+                                   typer.prompt(f"{provider.name} API key", hide_input=True).strip())
+        typer.echo(f"{provider.name} is paid: the GPU test costs about US$ 0.05 (a few minutes on the cheapest GPU).")
         if not typer.confirm("Run the paid GPU test now?", default=False):
-            _fail("cancelled; RunPod stays pending")
+            _fail(f"cancelled; {provider.name} stays pending")
     elif provider_id == "kaggle":
         if not credentials.has_secret("kaggle", "api_token"):
             pasted_now = True
@@ -288,7 +290,7 @@ def _connect(th, provider_id: str) -> None:
             credentials.delete_secret(provider_id, "api_token" if provider_id == "kaggle" else "api_key")
             _fail(f"{provider.name} did not accept that key ({reason}).\n"
                   "  Nothing was saved. Run this command again and paste a fresh token.")
-        if provider_id in ("kaggle", "runpod"):
+        if provider_id in ("kaggle", "runpod", "vast"):
             # A key that was already saved is never deleted because of one failed check (it may be the network
             # or the provider). Replacing it is the user's decision.
             field = "api_token" if provider_id == "kaggle" else "api_key"
@@ -741,9 +743,10 @@ def status(job_id: str, as_json: bool = JSON) -> None:
 
 
 @app.command()
-def approve(job_id: str, paid: bool = typer.Option(False, "--paid", help="Also allow a paid provider.")) -> None:
+def approve(job_id: str, paid: bool = typer.Option(False, "--paid", help="Also allow a paid provider."),
+            option: int = typer.Option(1, "--option", help="Which paid choice to run on (1 = the cheapest).")) -> None:
     """Approve a job waiting for your OK."""
-    _print(_service().approve(job_id, allow_paid=paid))
+    _print(_service().approve(job_id, allow_paid=paid, option=option - 1))
 
 
 @app.command()

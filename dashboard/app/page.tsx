@@ -5,6 +5,7 @@ import { Shell, type PaletteItem } from "@/components/Shell";
 import { play } from "@/components/sound";
 import { jobAction, usePoll } from "@/components/usePoll";
 import { StopButton } from "@/components/StopButton";
+import { PaidChoices } from "@/components/PaidChoices";
 import { ago, money } from "@/lib/labels";
 import type { Overview } from "@/lib/data";
 
@@ -35,9 +36,9 @@ export default function Home() {
     }
   }, [data]);
 
-  const act = async (id: string, action: string) => {
+  const act = async (id: string, action: string, args: Record<string, unknown> = {}) => {
     setBusy(id + action);
-    const { ok, body } = await jobAction(id, action);
+    const { ok, body } = await jobAction(id, action, args);
     setBusy(null);
     setNote(ok ? null : body.error ?? "Could not reach TierHopper");
     reload();
@@ -106,14 +107,17 @@ export default function Home() {
               <div className="name">
                 {p.project && p.project !== "default" ? `${p.project} · ` : ""}{p.name}
                 <small>{p.line}</small>
-                {(p.approval || ["running", "wait", "need", "paused"].includes(p.statusKey)) && (
+                {(p.approval || ["running", "wait", "need", "paused"].includes(p.statusKey)) && (<>
+                  {p.approval && p.approval.options.length > 0 && (
+                    <PaidChoices options={p.approval.options} busy={!!busy} onChoose={(i) => act(p.id, "approve", { option: i })} />
+                  )}
                   <div className="need-actions">
-                    {p.approval && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "approve")}>Approve</button>}
+                    {p.approval && !p.approval.options.length && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "approve")}>Approve</button>}
                     {p.held && <button className="btn primary" disabled={!!busy} onClick={() => act(p.id, "retry")}>Send again to {p.held.provider}</button>}
                     {p.approval?.paid && <button className="btn" disabled={!!busy} onClick={() => act(p.id, "deny")}>Wait for free credit</button>}
                     <StopButton disabled={!!busy} onStop={() => act(p.id, "cancel")} />
                   </div>
-                )}
+                </>)}
               </div>
               <div className="bar" title={p.silent ? `Active. ${p.step ?? "This job does not report its progress."}` : undefined}>{p.silent
                 ? <div className={`fill active s-${p.statusKey}`} />

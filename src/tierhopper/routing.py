@@ -30,6 +30,7 @@ class Candidate:
     gpu: GpuOffer
     credit: CreditSnapshot | None
     alternatives: list[GpuOffer] = field(default_factory=list)  # slower GPUs that also fit, fastest first
+    options: list[GpuOffer] = field(default_factory=list)  # paid only: every GPU that fits, cheapest job first
     score: float = 0.0
     terms: dict[str, float] = field(default_factory=dict)
 
@@ -122,10 +123,15 @@ def plan_route(
         best = pick_gpu(p, fits, credit, spec, stats.get(p.id), t4_hours)
         slower = sorted((g for g in fits if speed_of(g, stats.get(p.id)) < speed_of(best, stats.get(p.id))),
                         key=lambda g: -speed_of(g, stats.get(p.id)))
-        ok.append(Candidate(p, best, credit, alternatives=[] if p.kind == ProviderKind.PAID else slower))
+        paid = p.kind == ProviderKind.PAID
+        by_cost = sorted(fits, key=lambda g: job_cost(g, spec, stats.get(p.id), t4_hours)) if paid else []
+        ok.append(Candidate(p, best, credit, alternatives=[] if paid else slower, options=by_cost))
     _score(ok, stats, at or now())
-    ok.sort(key=lambda c: (c.provider.kind == ProviderKind.PAID, -speed_of(c.gpu, stats.get(c.provider.id)),
-                           -c.score))
+    # Free: the fastest first. Paid: the cheapest whole job first (a faster GPU can cost less in the end).
+    ok.sort(key=lambda c: (c.provider.kind == ProviderKind.PAID,
+                           job_cost(c.gpu, spec, stats.get(c.provider.id), t4_hours)
+                           if c.provider.kind == ProviderKind.PAID else 0.0,
+                           -speed_of(c.gpu, stats.get(c.provider.id)), -c.score))
     return ok, rejected
 
 
@@ -149,13 +155,12 @@ def pick_gpu(provider: Provider, fits: list[GpuOffer], credit: CreditSnapshot | 
     """Fastest GPU the remaining free credit can pay for.
 
     If no GPU can finish the job on the credit left, take the one that does the most work per dollar:
-    the job gets as far as possible before it hops. Paid providers keep the cheapest GPU that fits
-    (real money is never spent on speed by default). Without an estimate we budget for the job's
-    whole time limit, which is the worst case.
+    the job gets as far as possible before it hops. Paid providers take the GPU on which the whole job
+    costs least: price per hour times the hours it needs there (a faster GPU can be cheaper overall).
+    Without an estimate we budget for the job's whole time limit, which is the worst case.
     """
-    cheapest = min(fits, key=lambda g: g.usd_per_hour)
     if provider.kind == ProviderKind.PAID:
-        return cheapest
+        return min(fits, key=lambda g: (job_cost(g, spec, stats, t4_hours), g.usd_per_hour))
     by_speed = sorted(fits, key=lambda g: (-speed_of(g, stats), g.usd_per_hour))
     if credit is None:
         return by_speed[0]

@@ -3,7 +3,7 @@
   --text: #e6edf3; --muted: #8b95a5; --faint: #5b6576;
   --brand: #5ee0ff; --grid: rgba(94,224,255,.035);
   --run: #4f8cff; --done: #34d399; --need: #ff9f43; --wait: #6b7280; --stop: #f87171;
-  --p-modal: #a78bfa; --p-kaggle: #2dd4bf; --p-lightning: #facc15; --p-runpod: #f472b6;
+  --p-modal: #a78bfa; --p-kaggle: #2dd4bf; --p-lightning: #facc15; --p-runpod: #f472b6; --p-vast: #60a5fa;
   --font: var(--f-geist), system-ui, sans-serif; --mono: var(--f-geist-mono), ui-monospace, monospace;
   --head: var(--font); --radius: 10px; --glow: 0 0 0 1px rgba(94,224,255,.08), 0 8px 30px rgba(0,0,0,.35);
   color-scheme: dark;
@@ -13,7 +13,7 @@
   --text: #9dff9d; --muted: #4fd16a; --faint: #2c8a40;
   --brand: #b6ff5e; --grid: rgba(80,255,120,.04);
   --run: #5ee6ff; --done: #7dff7d; --need: #ffcc4d; --wait: #3f8f52; --stop: #ff6b6b;
-  --p-modal: #c4a2ff; --p-kaggle: #5effd8; --p-lightning: #fff45e; --p-runpod: #ff8fd0;
+  --p-modal: #c4a2ff; --p-kaggle: #5effd8; --p-lightning: #fff45e; --p-runpod: #ff8fd0; --p-vast: #8cc8ff;
   --font: var(--f-geist-mono), monospace; --mono: var(--f-geist-mono), monospace; --head: var(--f-vt323), monospace;
   --radius: 2px; --glow: 0 0 12px rgba(80,255,120,.15);
   color-scheme: dark;
@@ -23,7 +23,7 @@
   --text: #1c1917; --muted: #57534e; --faint: #a8a29e;
   --brand: #0e7490; --grid: transparent;
   --run: #2563eb; --done: #059669; --need: #d97706; --wait: #78716c; --stop: #dc2626;
-  --p-modal: #7c3aed; --p-kaggle: #0d9488; --p-lightning: #ca8a04; --p-runpod: #db2777;
+  --p-modal: #7c3aed; --p-kaggle: #0d9488; --p-lightning: #ca8a04; --p-runpod: #db2777; --p-vast: #2563eb;
   --glow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.04);
   color-scheme: light;
 }
@@ -269,3 +269,9 @@ code.cmd { display: block; font: 12px var(--mono); padding: 8px 10px; background
   .stats { gap: 18px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+.paid-choices { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 12px; }
+.paid-choice { display: grid; grid-template-columns: 10px 1fr auto auto; align-items: center; gap: 12px;
+  padding: 8px 10px; border: 1px solid var(--line-2); border-radius: 8px; }
+.paid-choice .dot { width: 10px; height: 10px; border-radius: 50%; }
+.paid-choice .what, .paid-choice .est { display: flex; flex-direction: column; }
+.paid-choice .est { text-align: right; }

@@ -28,6 +28,7 @@ export const PROVIDER_COLOR: Record<string, string> = {
   kaggle: "var(--p-kaggle)",
   lightning: "var(--p-lightning)",
   runpod: "var(--p-runpod)",
+  vast: "var(--p-vast)",
 };
 
 export function duration(seconds: number | null | undefined): string {

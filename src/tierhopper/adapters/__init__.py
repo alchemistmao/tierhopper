@@ -22,9 +22,13 @@ def get_adapter(name: str) -> ProviderAdapter:
         from tierhopper.adapters.runpod_adapter import RunPodAdapter
 
         return RunPodAdapter()
+    if name == "vast":
+        from tierhopper.adapters.vast_adapter import VastAdapter
+
+        return VastAdapter()
     raise AdapterError(f"no adapter named {name!r}")
 
 
-IMPLEMENTED = {"modal", "kaggle", "lightning", "runpod"}
+IMPLEMENTED = {"modal", "kaggle", "lightning", "runpod", "vast"}
 
 __all__ = ["IMPLEMENTED", "AdapterError", "ProviderAdapter", "get_adapter"]

@@ -21,9 +21,32 @@ export type ProjectRow = {
   when: string;
   startedAt: string;
   finishedAt: string | null;
-  approval?: { reason: string; paid: boolean };
+  approval?: Approval;
   held?: Held;
 };
+
+/** One paid machine the owner can choose: where, which GPU, and the estimated time and price. */
+export type PaidOption = {
+  provider: string; providerName: string; gpu: string; usdPerHour: number; hours: number; usd: number;
+  upperBound: boolean;
+};
+export type Approval = { reason: string; paid: boolean; options: PaidOption[] };
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function approvalOf(a: any): Approval {
+  const paid = a?.paid ?? null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const raw: any[] = paid ? (paid.options ?? [paid]) : [];
+  return {
+    reason: a?.reason ?? "",
+    paid: !!paid,
+    options: raw.map((o) => ({
+      provider: o.provider, providerName: o.provider_name ?? o.provider, gpu: o.gpu,
+      usdPerHour: Number(o.usd_per_hour ?? 0), hours: Number(o.hours ?? 0), usd: Number(o.usd ?? 0),
+      upperBound: !!o.upper_bound,
+    })),
+  };
+}
 
 /** A job whose program ended with an error: kept where it was, to be sent again to the same provider. */
 export type Held = { provider: string; lastLine: string };
@@ -290,8 +313,7 @@ export async function overview(): Promise<Overview> {
       etaSeconds: secs,
       eta: j.status === "done" ? "" : j.status === "queued" ? "in line" : waiting ? "in the provider's queue" : secs == null ? (j.status === "running" ? "active" : "—") : `${duration(secs)} left`,
       approval: j.status === "awaiting_approval"
-        ? { reason: j.estimate?.approval?.reason ?? "", paid: !!j.estimate?.approval?.paid }
-        : undefined,
+        ? approvalOf(j.estimate?.approval) : undefined,
       held: held(j, providers),
     };
   });
@@ -394,7 +416,7 @@ export type JobDetail = {
   gpu: { util: number | null; vramUsed: number | null; vramTotal: number | null; ts: string } | null;
   gpuHistory: number[];
   logTail: string[];
-  approval?: { reason: string; paid: boolean };
+  approval?: Approval;
   held?: Held;
 };
 
@@ -524,7 +546,7 @@ export async function jobDetail(id: string): Promise<JobDetail | null> {
       link: a.external_ref?.url ?? null,
     })),
     approval: job.status === "awaiting_approval"
-      ? { reason: job.estimate?.approval?.reason ?? "", paid: !!job.estimate?.approval?.paid } : undefined,
+      ? approvalOf(job.estimate?.approval) : undefined,
     held: held(job, providers),
     gpu: metrics[0]
       ? { util: metrics[0].gpu_util, vramUsed: metrics[0].vram_used_mb, vramTotal: metrics[0].vram_total_mb, ts: metrics[0].ts }

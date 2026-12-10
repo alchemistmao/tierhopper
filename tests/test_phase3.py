@@ -363,3 +363,58 @@ def test_lightning_tries_the_next_gpu_when_one_is_refused(monkeypatch):
         assert "refused every GPU" in str(e) and "not allowed" in str(e)
     else:
         raise AssertionError("a refusal with nothing left to try must be reported")
+
+
+def test_paid_approval_offers_the_three_cheapest_and_runs_only_where_chosen(tmp_path, monkeypatch):
+    import tierhopper.routing as routing
+
+    monkeypatch.setattr(routing, "IMPLEMENTED", routing.IMPLEMENTED | {"runpod", "vast"})
+    modal = FakeAdapter("modal", [], resets_in_days=1, fail_submit=True)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=5, fail_submit=True)
+    runpod, vast = FakeAdapter("runpod", [], resets_in_days=30), FakeAdapter("vast", [], resets_in_days=30)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
+    th.adapter_factory = {"modal": modal, "kaggle": kaggle, "runpod": runpod, "vast": vast}.__getitem__
+    for pid in ("runpod", "vast"):
+        p = store.get_provider(pid)
+        store.upsert_provider(p.model_copy(update={"status": ProviderStatus.ACTIVE}))
+
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    paid = store.get_job(job_id).estimate["approval"]["paid"]
+    options = paid["options"]
+    assert len(options) == 3 and [o["usd"] for o in options] == sorted(o["usd"] for o in options)
+    assert all({"provider_name", "gpu", "hours", "usd", "usd_per_hour"} <= set(o) for o in options)
+    assert (paid["provider"], paid["gpu"]) == (options[0]["provider"], options[0]["gpu"])  # cheapest first
+    # The owner picks a runpod choice: the job runs there, on that GPU, never on the cheaper Vast.ai.
+    pick = next(i for i, o in enumerate(options) if o["provider"] == "runpod") if any(
+        o["provider"] == "runpod" for o in options) else 1
+    chosen = options[pick]
+    assert th.approve(job_id, option=pick)["status"] == "running"
+    attempt = next(a for a in store.attempts.values() if a.provider_id in ("runpod", "vast"))
+    assert (attempt.provider_id, attempt.gpu_type) == (chosen["provider"], chosen["gpu"])
+    assert "_paid_choice" not in store.get_job(job_id).spec  # one approval, one run
+    assert th.approve(job_id, option=7).get("note") == "nothing to approve"
+
+
+def test_a_choice_number_that_does_not_exist_is_refused(tmp_path, monkeypatch):
+    import tierhopper.routing as routing
+
+    monkeypatch.setattr(routing, "IMPLEMENTED", routing.IMPLEMENTED | {"vast"})
+    modal = FakeAdapter("modal", [], resets_in_days=1, fail_submit=True)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=5, fail_submit=True)
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
+    th.adapter_factory = {"modal": modal, "kaggle": kaggle, "vast": vast}.__getitem__
+    p = store.get_provider("vast")
+    store.upsert_provider(p.model_copy(update={"status": ProviderStatus.ACTIVE}))
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    assert "error" in th.approve(job_id, option=9) and vast.submitted == 0
+    assert store.get_job(job_id).status == "awaiting_approval"
+
+
+def test_whatsapp_lists_the_paid_choices():
+    from tierhopper.notify import option_text
+
+    text = option_text({"provider_name": "Vast.ai", "gpu": "A40", "hours": 0.5, "usd": 0.24})
+    assert text == "Vast.ai · A40 · about 30 min · about $0.24"
+    assert "up to 2.0 h" in option_text({"provider": "vast", "gpu": "L4", "hours": 2, "usd": 0.56,
+                                         "upper_bound": True})

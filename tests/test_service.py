@@ -116,10 +116,16 @@ def test_fast_gpu_must_fit_the_remaining_credit():
     best = pick_gpu(modal, modal.gpu_catalog, ten, spec, None, t4_hours=400)
     assert best.type == max(modal.gpu_catalog, key=lambda g: {"T4": 1, "L4": 1.5, "A10": 2, "L40S": 4,
                             "A100-40GB": 5, "A100-80GB": 5.5, "H100": 10}[g.type] / g.usd_per_hour).type
-    # paid providers never trade money for speed
+    # paid providers take the GPU on which the whole job costs least (hours there x price per hour)
+    from tierhopper.routing import job_cost
+
     runpod = store.get_provider("runpod")
     assert pick_gpu(runpod, runpod.gpu_catalog, None, spec, None, t4_hours=20).type == min(
-        runpod.gpu_catalog, key=lambda g: g.usd_per_hour).type
+        runpod.gpu_catalog, key=lambda g: job_cost(g, spec, None, 20)).type
+    slow_cheap, fast = GpuOffer(type="T4", vram_gb=16, usd_per_hour=0.30), GpuOffer(type="H100", vram_gb=80,
+                                                                                      usd_per_hour=1.50)
+    # 2 h x 1.50 beats 20 h x 0.30
+    assert pick_gpu(runpod, [slow_cheap, fast], None, spec, None, t4_hours=20).type == "H100"
 
 
 def test_expiring_credit_breaks_ties_between_equal_gpus(tmp_path):

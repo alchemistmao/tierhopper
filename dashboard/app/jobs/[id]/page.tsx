@@ -5,6 +5,7 @@ import { Replay } from "@/components/Replay";
 import { Shell } from "@/components/Shell";
 import { jobAction, usePoll } from "@/components/usePoll";
 import { StopButton } from "@/components/StopButton";
+import { PaidChoices } from "@/components/PaidChoices";
 import { duration, money } from "@/lib/labels";
 import type { JobDetail } from "@/lib/data";
 
@@ -18,9 +19,9 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const act = async (action: string) => {
+  const act = async (action: string, args: Record<string, unknown> = {}) => {
     setBusy(true);
-    const { ok, body } = await jobAction(id, action);
+    const { ok, body } = await jobAction(id, action, args);
     setBusy(false);
     if (action === "results" && ok) {
       const links = (body.links ?? []) as { url: string; kind: string }[];
@@ -64,8 +65,11 @@ export default function JobPage({ params }: { params: Promise<{ id: string }> })
           <div className="card section">
             <div className="h">Needs your OK</div>
             <p style={{ margin: "10px 0 14px" }}>{d.approval.reason}</p>
+            {d.approval.options.length > 0 && (
+              <PaidChoices options={d.approval.options} busy={busy} onChoose={(i) => act("approve", { option: i })} />
+            )}
             <div className="actions" style={{ margin: 0 }}>
-              <button className="btn primary" disabled={busy} onClick={() => act("approve")}>Approve</button>
+              {!d.approval.options.length && <button className="btn primary" disabled={busy} onClick={() => act("approve")}>Approve</button>}
               {d.approval.paid && <button className="btn" disabled={busy} onClick={() => act("deny")}>Wait for free credit</button>}
             </div>
           </div>

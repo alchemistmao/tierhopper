@@ -23,6 +23,14 @@ def configured() -> bool:
     return bool(credentials.get_secret("callmebot", "phone") and credentials.get_secret("callmebot", "apikey"))
 
 
+
+def option_text(o: dict[str, Any]) -> str:
+    """One paid choice in plain words: where, which GPU, about how long, about how much."""
+    hours, usd = float(o.get("hours") or 0), float(o.get("usd") or 0)
+    took = f"{hours * 60:.0f} min" if hours < 1 else f"{hours:.1f} h"
+    upper = "up to " if o.get("upper_bound") else "about "
+    return f"{o.get('provider_name', o.get('provider'))} · {o.get('gpu')} · {upper}{took} · {upper}${usd:.2f}"
+
 class WhatsApp:
     def __init__(self, sender=None) -> None:
         self._sender = sender or self._callmebot
@@ -53,6 +61,10 @@ class WhatsApp:
         head = "🟠 TierHopper · Needs your OK"
         what = f"{job.name}: {reason}"
         lines = [head, what]
+        options = (paid or {}).get("options") or []
+        if len(options) > 1:
+            lines += ["", "Cheapest choices (the link approves choice 1; pick another on the dashboard):"]
+            lines += [f"{i}. {option_text(o)}" for i, o in enumerate(options, 1)]
         if approve:
             lines += ["", f"✅ Approve: {approve}", f"✋ {'Wait for free credit' if paid else 'Cancel'}: {deny}"]
         else:

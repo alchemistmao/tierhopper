@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import glob
 import json
 import os
@@ -25,6 +26,7 @@ from tierhopper.models import (
     CreditUnit,
     EndReason,
     Event,
+    GpuOffer,
     Job,
     JobStatus,
     Provider,
@@ -89,6 +91,7 @@ MAX_HOPS = 10
 PACKAGE_KEEP = timedelta(days=7)   # a finished job's code package is removed from storage after this
 CLAIM_TTL = timedelta(minutes=20)  # a provider may take minutes to build an image before the job is submitted
 MAX_ERRORS = 2
+PAID_OPTIONS = 3  # the cheapest paid choices shown to the owner when asking to pay
 APPROVAL_GPU_HOURS = 12.0  # ask before a job estimated above this many GPU-hours (env override)
 CREDIT_WORDS = ("quota", "credit", "billing", "payment method", "insufficient funds", "spend limit")
 
@@ -456,14 +459,25 @@ class TierHopper:
         if self.notifier:
             self.notifier.approval_needed(job, reason, paid)
 
-    def approve(self, job_id: str, allow_paid: bool = False, channel: str = "cli") -> dict[str, Any]:
-        """Approve a job waiting for approval (over the GPU-hours limit and/or a paid provider)."""
+    def approve(self, job_id: str, allow_paid: bool = False, channel: str = "cli",
+                option: int | None = None) -> dict[str, Any]:
+        """Approve a job waiting for approval (over the GPU-hours limit and/or a paid provider).
+
+        option: which of the paid choices shown to the owner (0 = the cheapest, the default)."""
         job = self.store.get_job(job_id)
         if job.status != JobStatus.AWAITING_APPROVAL:
             return {"job_id": job.id, "status": job.status.value, "note": "nothing to approve"}
         request = job.estimate.get("approval") or {}
-        job.estimate["approval"] = {**request, "approved_at": now().isoformat(), "channel": channel}
-        if request.get("paid") or allow_paid:
+        paid = request.get("paid") or None
+        choices = (paid.get("options") or [paid]) if paid else []
+        index = option or 0
+        if choices and not 0 <= index < len(choices):
+            return {"job_id": job.id, "status": job.status.value, "error": f"no paid choice number {index + 1}"}
+        job.estimate["approval"] = {**request, "approved_at": now().isoformat(), "channel": channel,
+                                    **({"chosen": index} if choices else {})}
+        if choices:  # the run goes exactly where the owner chose, never to another paid machine
+            job.spec["_paid_choice"] = {"provider": choices[index]["provider"], "gpu": choices[index]["gpu"]}
+        if paid or allow_paid:
             job.spec["_allow_paid"] = True
         job.status = JobStatus.QUEUED
         self.store.update_job(job)
@@ -657,8 +671,14 @@ class TierHopper:
                 # A run withdrawn from a provider's queue never had a machine: say that, not "taken back".
                 failures[self.store.get_provider(a.provider_id).name] = (
                     NO_GPU_IN_TIME if (a.message or "").startswith(NO_GPU_PREFIX) else WHY.get(a.end_reason, "stopped"))
+        choice = job.spec.get("_paid_choice") if allow_paid else None
         for cand in candidates:
             paid = cand.provider.kind == ProviderKind.PAID
+            if paid and choice:  # only the provider and GPU the owner chose
+                gpu = next((g for g in [cand.gpu, *cand.options] if g.type == choice["gpu"]), None)
+                if cand.provider.id != choice["provider"] or gpu is None:
+                    continue
+                cand = dataclasses.replace(cand, gpu=gpu)
             if paid:  # the monthly cap holds at every dispatch, not only when asking
                 cost, spent = self._paid_cost(job, shard, cand), self.month_spent_usd(cand.provider.id)
                 if spent + cost > cand.provider.spend_cap_usd:
@@ -700,6 +720,7 @@ class TierHopper:
             self.store.update_attempt(attempt)
             if paid:  # an approval pays for one run: any later paid run (another part, a hop) asks again
                 job.spec["_allow_paid"] = False
+                job.spec.pop("_paid_choice", None)
             shard.status = JobStatus.RUNNING
             self.store.update_shard(shard)
             job.status = JobStatus.RUNNING
@@ -755,16 +776,25 @@ class TierHopper:
         if free_later:
             return False
         failures = {**self._why_not_free(why_not, providers, credits), **(failures or {})}
-        best = paid[0]
-        cost = self._paid_cost(job, shard, best)
-        spent = self.month_spent_usd(best.provider.id)
-        if spent + cost > best.provider.spend_cap_usd:
-            self._event(job, "spend_cap", provider=best.provider.id, spent=spent, cap=best.provider.spend_cap_usd)
+        options = []
+        for cand in paid:  # every provider and GPU that can run it, within each provider's monthly cap
+            spent = self.month_spent_usd(cand.provider.id)
+            for gpu in cand.options or [cand.gpu]:
+                option = self._paid_estimate(job, shard, cand.provider, gpu)
+                if spent + option["usd"] <= cand.provider.spend_cap_usd:
+                    options.append(option)
+        if not options:
+            best = paid[0]
+            self._event(job, "spend_cap", provider=best.provider.id, spent=self.month_spent_usd(best.provider.id),
+                        cap=best.provider.spend_cap_usd)
             return False
+        options = sorted(options, key=lambda o: (o["usd"], o["hours"]))[:PAID_OPTIONS]
+        best = options[0]
         shard.status = JobStatus.QUEUED
         self.store.update_shard(shard)
-        self._request_approval(job, paid_reason(failures or {}, best.provider.name, cost),
-                               paid={"provider": best.provider.id, "gpu": best.gpu.type, "usd": cost})
+        self._request_approval(job, paid_reason(failures or {}, best["provider_name"], best["usd"]),
+                               paid={"provider": best["provider"], "gpu": best["gpu"], "usd": best["usd"],
+                                     "options": options})
         return True
 
     @staticmethod
@@ -792,9 +822,19 @@ class TierHopper:
         return out
 
     def _paid_cost(self, job: Job, shard: Shard, cand: Candidate) -> float:
-        t4_left = (job.estimate.get("t4_hours") or 1.0) * (1 - shard.progress)
-        hours = t4_left / speed_of(cand.gpu, self.stats().get(cand.provider.id))
-        return round(hours * cand.gpu.usd_per_hour, 2)
+        return self._paid_estimate(job, shard, cand.provider, cand.gpu)["usd"]
+
+    def _paid_estimate(self, job: Job, shard: Shard, provider: Provider, gpu: GpuOffer) -> dict[str, Any]:
+        """Price and time of what is left of the job on this paid GPU. Without a size estimate, the job's
+        whole time limit: the most it can cost (upper_bound)."""
+        t4 = job.estimate.get("t4_hours")
+        if t4:
+            hours, upper = t4 * (1 - shard.progress) / speed_of(gpu, self.stats().get(provider.id)), False
+        else:
+            hours, upper = self._spec(job).timeout_minutes / 60, True
+        return {"provider": provider.id, "provider_name": provider.name, "gpu": gpu.type,
+                "usd_per_hour": gpu.usd_per_hour, "hours": round(hours, 2),
+                "usd": round(hours * gpu.usd_per_hour, 2), "upper_bound": upper}
 
     def _package_url(self, job: Job) -> str | None:
         if not (self.blobs and job.spec.get("_package")):
@@ -1572,7 +1612,9 @@ class TierHopper:
 
     def dashboard_action(self, job_id: str, action: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
-        handlers = {"approve": lambda: self.approve(job_id, channel="dashboard"),
+        option = args.get("option")
+        handlers = {"approve": lambda: self.approve(job_id, channel="dashboard",
+                                                    option=int(option) if isinstance(option, int) else None),
                     "deny": lambda: self.deny(job_id, channel="dashboard"),
                     "pause": lambda: self.pause(job_id, channel="dashboard"),
                     "resume": lambda: self.resume(job_id, channel="dashboard"),

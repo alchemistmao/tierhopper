@@ -135,3 +135,30 @@ providers:
       start_give_up_minutes: 60   # a paid machine that does not start is not waited for
     spend_cap_usd: 20
     validation_test: gpu-smoke-30s
+
+  vast:
+    name: Vast.ai
+    kind: paid
+    adapter: vast
+    signup_url: https://cloud.vast.ai/
+    api_key_url: https://cloud.vast.ai/manage-keys/
+    login_command: null
+    requirements: {email: true, phone: false, card: true, notes: "Paid, prepaid credit. Used only after explicit approval. On-demand machines only (interruptible ones can be paused); each machine is destroyed when its job ends, because Vast bills the disk while it exists."}
+    credit_model: {type: pay_as_you_go, amount: 20, resets: monthly, notes: Hard cap of US$ 20/month.}
+    gpu_catalog:   # cheapest verified on-demand offer with reliability >= 0.98, read from Vast's search (2026-12-10)
+      - {type: L4, vram_gb: 24, usd_per_hour: 0.28}
+      - {type: RTX-4090, vram_gb: 24, usd_per_hour: 0.36}
+      - {type: A40, vram_gb: 48, usd_per_hour: 0.48}
+      - {type: A100-80GB, vram_gb: 80, usd_per_hour: 0.87}
+    max_session_hours: null
+    max_concurrent: 2
+    limits:
+      package_inline_mb: 0        # the job always downloads its folder (needs storage)
+      package_fetch_mb: 200       # same download as RunPod (measured there); re-measure on Vast's first runs
+      custom_image: false
+      disk_per_job: true          # the machine's disk is asked for per job: its disk_gb + disk_base_gb (min 40 GB)
+      disk_base_gb: 14            # RunPod's measured value, used until Vast's own is measured
+      start_minutes: 15
+      start_give_up_minutes: 60   # a paid machine that does not start is not waited for
+    spend_cap_usd: 20
+    validation_test: gpu-smoke-30s
