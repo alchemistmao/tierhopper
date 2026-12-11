@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from tierhopper.adapters import IMPLEMENTED, SECRETS_READY
+from tierhopper.adapters import DOCKER_READY, IMPLEMENTED, SECRETS_READY
 from tierhopper.models import CreditSnapshot, CreditUnit, GpuOffer, Provider, ProviderKind, ProviderStatus, now
 from tierhopper.spec import JobSpec
 from tierhopper.stats import ProviderStats, static_speed
@@ -81,6 +81,9 @@ def plan_route(
             continue
         if p.adapter not in IMPLEMENTED:
             rejected.append(Rejection(p.id, "no adapter yet"))
+            continue
+        if spec.docker and p.adapter not in DOCKER_READY:
+            rejected.append(Rejection(p.id, "cannot run Docker inside a job"))
             continue
         if spec.secrets and p.adapter not in SECRETS_READY:
             rejected.append(Rejection(p.id, f"cannot hand a job its secrets yet ({', '.join(spec.secrets)})"))

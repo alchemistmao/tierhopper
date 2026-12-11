@@ -293,9 +293,9 @@ def test_a_job_with_its_own_image_only_goes_where_images_run_and_old_jobs_keep_t
     assert "image" not in plain.model_dump_json(exclude_none=True) and plain.spec_hash() != own.spec_hash()
     import hashlib
     import json
-    # `image`, `progress`, `disk_gb` and `secrets` came later: none may change the hash of a job that ran before them.
+    # Fields added later (image, progress, disk_gb, secrets, docker) never change the hash of an older job.
     old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image", "progress", "disk_gb",
-                                    "secrets"})
+                                    "secrets", "docker"})
     assert plain.spec_hash() == hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -582,3 +582,22 @@ def test_the_runner_gives_the_secret_to_the_job_only_and_masks_it(monkeypatch):
     log = io.StringIO()
     runner.pump(io.StringIO("token is hf_secret_123\n"), log)
     assert log.getvalue() == "token is ***\n" and list(runner.tail)[-1] == "token is ***"
+
+
+def test_a_job_that_runs_docker_is_refused_when_sent_not_on_a_paid_machine(tmp_path, monkeypatch):
+    import shutil
+
+    import pytest
+
+    from tierhopper.spec import JobSpec, SpecError
+
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    job = tmp_path / "job"
+    shutil.copytree(EXAMPLE, job)
+    (job / "tierhopper.yaml").write_text((job / "tierhopper.yaml").read_text() + "\ndocker: true\n")
+    with pytest.raises(SpecError, match="docker: true"):
+        th.submit_job(str(job))
+    assert store.list_jobs() == [] and vast.submitted == 0
+    plain = JobSpec(name="a", entrypoint="python x.py")
+    assert JobSpec(name="a", entrypoint="python x.py", docker=True).spec_hash() == plain.spec_hash()

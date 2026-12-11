@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from tierhopper import config, credentials, ingest
-from tierhopper.adapters import IMPLEMENTED, AdapterError, ProviderAdapter, get_adapter
+from tierhopper.adapters import DOCKER_READY, IMPLEMENTED, AdapterError, ProviderAdapter, get_adapter
 from tierhopper.adapters.base import AttemptPlan, AttemptState, build_package, extract_tar, reports_progress
 from tierhopper.models import (
     Attempt,
@@ -39,7 +39,7 @@ from tierhopper.progress import parse_counter, parse_report, parse_step
 from tierhopper.redact import redact
 from tierhopper.registry import sync_registry
 from tierhopper.routing import COST_MARGIN, Candidate, plan_route, speed_of
-from tierhopper.spec import PROGRESS_MISSING, PROGRESS_NOT_CALLED, JobSpec, SpecError, load_spec
+from tierhopper.spec import DOCKER_UNSUPPORTED, PROGRESS_MISSING, PROGRESS_NOT_CALLED, JobSpec, SpecError, load_spec
 from tierhopper.stats import ProviderStats, compute_stats, estimate_t4_hours
 from tierhopper.storage_r2 import Keys
 from tierhopper.store.base import NotFound, Store
@@ -382,6 +382,8 @@ class TierHopper:
             raise SpecError(PROGRESS_MISSING)
         if spec.progress != "none" and not reports_progress(package):
             raise SpecError(PROGRESS_NOT_CALLED % spec.progress.unit)
+        if spec.docker and not DOCKER_READY:
+            raise SpecError(DOCKER_UNSUPPORTED)
         _, missing = credentials.job_secrets(spec.secrets)
         if missing:
             raise SpecError(secret_missing(missing))

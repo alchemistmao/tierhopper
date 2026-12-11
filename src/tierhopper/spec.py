@@ -59,6 +59,11 @@ class ProgressConfig(_Strict):
     unit: str = Field(pattern=r"^[a-z][a-z ]{0,23}$")
 
 
+DOCKER_UNSUPPORTED = (
+    "this job declares `docker: true` (it runs Docker inside the machine), and no provider TierHopper uses can "
+    "do that yet: the machines of Vast.ai, RunPod, Lightning, Modal and Kaggle are themselves containers, with "
+    "no Docker daemon inside. Nothing was started and nothing was spent.")
+
 PROGRESS_MISSING = (
     "tierhopper.yaml must say how the job reports progress. Add one of:\n"
     "  progress: {unit: prompts}   # the job reports; `unit` is what it counts (pages, prompts, steps...)\n"
@@ -106,6 +111,9 @@ class JobSpec(_Strict):
     # Names of secrets the job reads as environment variables (e.g. HF_TOKEN). Only the names live here: the
     # values are saved once with `tierhopper secret set NAME` and handed to the job's machine at start.
     secrets: list[str] = Field(default_factory=list, max_length=16)
+    # The job runs Docker itself (docker build / docker run inside the machine). No provider offers that yet, so
+    # such a job is refused when sent instead of failing on a paid machine.
+    docker: bool = False
 
     @field_validator("secrets")
     @classmethod
@@ -134,7 +142,7 @@ class JobSpec(_Strict):
     def spec_hash(self) -> str:
         """Stable hash of the fields that affect runtime (used for history-based estimates)."""
         relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid", "progress", "disk_gb",
-                                            "secrets"})
+                                            "secrets", "docker"})
         if relevant.get("image") is None:
             relevant.pop("image")  # jobs written before `image:` existed keep their hash, and their history
         raw = json.dumps(relevant, sort_keys=True).encode()
