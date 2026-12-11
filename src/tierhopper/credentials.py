@@ -78,8 +78,12 @@ def set_secret(provider: str, field: str, value: str) -> None:
         redact.register(value)
 
 
+JOB_SECRET = "job_secret"  # secrets handed to jobs (HF_TOKEN...): provider "job_secret", field = the name
+JOB_SECRET_INDEX = "_names"  # the names saved, comma separated (a keychain cannot be listed)
+
 # Stored alongside secrets for convenience, but not sensitive: never mask these in logs.
-NOT_SECRET = {"bucket", "teamspace", "username", "account_id", "user_id", "ingest_url", "action_url", "url",
+NOT_SECRET = {JOB_SECRET_INDEX, "bucket", "teamspace", "username", "account_id", "user_id", "ingest_url",
+              "action_url", "url",
               "publishable_key", "allowed_email"}
 
 
@@ -108,3 +112,29 @@ def delete_secret(provider: str, field: str) -> None:
 
 def has_secret(provider: str, field: str) -> bool:
     return get_secret(provider, field) is not None
+
+
+def job_secret_names() -> list[str]:
+    return [n for n in (get_secret(JOB_SECRET, JOB_SECRET_INDEX) or "").split(",") if n]
+
+
+def set_job_secret(name: str, value: str) -> None:
+    set_secret(JOB_SECRET, name, value)
+    names = job_secret_names()
+    if name not in names:
+        set_secret(JOB_SECRET, JOB_SECRET_INDEX, ",".join([*names, name]))
+
+
+def delete_job_secret(name: str) -> None:
+    delete_secret(JOB_SECRET, name)
+    names = [n for n in job_secret_names() if n != name]
+    if names:
+        set_secret(JOB_SECRET, JOB_SECRET_INDEX, ",".join(names))
+    else:
+        delete_secret(JOB_SECRET, JOB_SECRET_INDEX)
+
+
+def job_secrets(names: list[str]) -> tuple[dict[str, str], list[str]]:
+    """The values of these job secrets, and the names that are not saved on this machine."""
+    found = {n: v for n in names if (v := get_secret(JOB_SECRET, n))}
+    return found, [n for n in names if n not in found]

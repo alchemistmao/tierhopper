@@ -30,5 +30,6 @@ def get_adapter(name: str) -> ProviderAdapter:
 
 
 IMPLEMENTED = {"modal", "kaggle", "lightning", "runpod", "vast"}
+SECRETS_READY = {"lightning", "runpod", "vast"}  # can hand a job its secrets (tierhopper.yaml `secrets:`)
 
-__all__ = ["IMPLEMENTED", "AdapterError", "ProviderAdapter", "get_adapter"]
+__all__ = ["IMPLEMENTED", "SECRETS_READY", "AdapterError", "ProviderAdapter", "get_adapter"]

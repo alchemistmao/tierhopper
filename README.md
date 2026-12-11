@@ -159,6 +159,13 @@ monthly free credit, and TierHopper stops before that.
 **Where is my code sent?** Only to the provider that runs the job, in your own account.
 `.env*`, `kaggle.json` and `.git` are left out of the package automatically.
 
+**How does a job get a token (e.g. `HF_TOKEN` for a gated model)?** List its name in `tierhopper.yaml`,
+`secrets: [HF_TOKEN]`, and save the value once with `tierhopper secret set HF_TOKEN` (typed hidden, kept in
+the system keychain and, in full mode, in the cloud service's variables). The job's machine gets it as an
+environment variable; it is never in the package, and any line the job prints has it masked. Jobs with
+secrets run on Vast.ai, RunPod and Lightning (not yet Kaggle or Modal); `submit_job` refuses one whose
+secret is not saved.
+
 **What shows up in my Kaggle account?** Each run is a private notebook named `th-…`. You can delete
 them whenever you like.
 

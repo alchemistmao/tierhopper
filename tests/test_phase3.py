@@ -293,8 +293,9 @@ def test_a_job_with_its_own_image_only_goes_where_images_run_and_old_jobs_keep_t
     assert "image" not in plain.model_dump_json(exclude_none=True) and plain.spec_hash() != own.spec_hash()
     import hashlib
     import json
-    # `image`, `progress` and `disk_gb` came later: none may change the hash of a job that ran before them.
-    old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image", "progress", "disk_gb"})
+    # `image`, `progress`, `disk_gb` and `secrets` came later: none may change the hash of a job that ran before them.
+    old = plain.model_dump(exclude={"name", "estimate_hours", "allow_paid", "image", "progress", "disk_gb",
+                                    "secrets"})
     assert plain.spec_hash() == hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -495,3 +496,89 @@ def test_every_provider_upgrades_what_old_images_ship_after_the_job_requirements
     for module in (lightning_adapter, runpod_adapter, vast_adapter):
         assert "pip_step(" in inspect.getsource(module), module.__name__
     assert "brotli>=1.2" in kaggle_adapter._RUNNER
+
+
+def _job_with_secret(tmp_path) -> str:
+    import shutil
+
+    job = tmp_path / "job"
+    shutil.copytree(EXAMPLE, job)
+    spec = job / "tierhopper.yaml"
+    spec.write_text(spec.read_text() + "\nsecrets: [HF_TOKEN]\n")
+    return str(job)
+
+
+def test_a_job_gets_its_secret_only_where_it_can_be_handed_over_and_is_refused_without_it(tmp_path, monkeypatch):
+    import pytest
+
+    from tierhopper import credentials
+    from tierhopper.spec import SpecError
+
+    seen = []
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    submit = vast.submit
+    vast.submit = lambda plan: (seen.append(plan), submit(plan))[1]
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    job = _job_with_secret(tmp_path)
+    with pytest.raises(SpecError, match="tierhopper secret set HF_TOKEN"):  # never sent without it
+        th.submit_job(job)
+
+    credentials.set_job_secret("HF_TOKEN", "hf_example_value")
+    assert credentials.job_secret_names() == ["HF_TOKEN"]
+    job_id = th.submit_job(job)["job_id"]
+    th.approve(job_id)  # Kaggle and Modal cannot receive secrets: only Vast is offered
+    assert store.get_job(job_id).status == "running" and seen[-1].secrets == {"HF_TOKEN": "hf_example_value"}
+    assert "hf_example_value" not in repr(seen[-1]) and "hf_example_value" not in str(store.get_job(job_id).spec)
+
+    credentials.delete_job_secret("HF_TOKEN")  # gone from the machine that dispatches: the job waits, says why
+    assert credentials.job_secret_names() == []
+    job2 = th.submit_job(EXAMPLE)["job_id"]  # (a job without secrets is not affected)
+    assert store.get_job(job2).status != "failed"
+
+
+def test_secret_routing_names_and_hash():
+    import pytest
+
+    from tierhopper.registry import load_registry
+    from tierhopper.spec import JobSpec, SpecError
+
+    providers = [p.model_copy(update={"status": "active"}) for p in load_registry()]
+    spec = JobSpec(name="a", entrypoint="python x.py", secrets=["HF_TOKEN"])
+    ok, rejected = plan_route(spec, providers, {}, allow_paid=True)
+    assert {c.provider.id for c in ok} <= {"vast", "runpod", "lightning"} and ok
+    assert any(r.provider_id == "kaggle" and "secrets" in r.reason for r in rejected)
+    assert spec.spec_hash() == JobSpec(name="a", entrypoint="python x.py").spec_hash()
+    for bad in (["hf_token"], ["TH_X"], ["A", "A"]):
+        with pytest.raises(SpecError):
+            parse_spec({"name": "a", "entrypoint": "x", "secrets": bad})
+
+
+def test_the_runner_gives_the_secret_to_the_job_only_and_masks_it(monkeypatch):
+    import base64
+    import importlib
+    import io
+    import json
+
+    from tierhopper.adapters.base import AttemptPlan
+    from tierhopper.adapters.vast_adapter import _env
+    from tierhopper.models import GpuOffer
+    from tierhopper.spec import JobSpec
+
+    plan = AttemptPlan(attempt_id="a", job_id="j", spec=JobSpec(name="a", entrypoint="x"), package=b"",
+                       gpu=GpuOffer(type="A40", vram_gb=48), secrets={"HF_TOKEN": "hf_secret_123"})
+    flags = _env(plan)
+    packed = flags.split("TH_SECRETS_B64=")[1]
+    assert "hf_secret_123" not in flags and json.loads(base64.b64decode(packed)) == {"HF_TOKEN": "hf_secret_123"}
+    assert "TH_SECRETS" not in _env(AttemptPlan(attempt_id="a", job_id="j", spec=plan.spec, package=b"",
+                                                gpu=plan.gpu))
+
+    import tierhopper.runner_script as runner
+
+    monkeypatch.setenv("TH_SECRETS_B64", packed)  # read when the runner starts
+    runner = importlib.reload(runner)
+    import os
+
+    assert runner.SECRETS == {"HF_TOKEN": "hf_secret_123"} and "TH_SECRETS_B64" not in os.environ
+    log = io.StringIO()
+    runner.pump(io.StringIO("token is hf_secret_123\n"), log)
+    assert log.getvalue() == "token is ***\n" and list(runner.tail)[-1] == "token is ***"

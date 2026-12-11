@@ -23,6 +23,9 @@ control_app = typer.Typer(no_args_is_help=True, help="Cloud service (scheduler +
 app.add_typer(spec_app, name="spec")
 app.add_typer(config_app, name="config")
 app.add_typer(control_app, name="control")
+secret_app = typer.Typer(no_args_is_help=True,
+                         help="Secrets handed to jobs as environment variables (tierhopper.yaml `secrets:`).")
+app.add_typer(secret_app, name="secret")
 
 # Keychain entries copied into the cloud service's variables, as TIERHOPPER_<PROVIDER>_<FIELD>.
 CONTROL_SECRETS = [("supabase", "url"), ("supabase", "secret_key"), ("dashboard", "allowed_email"),
@@ -91,6 +94,67 @@ def spec_check(path: str = typer.Argument(".", help="tierhopper.yaml or its dire
         _fail(str(e))
     gpu = f"≥{spec.gpu.min_vram_gb:g} GB" if spec.gpu.min_vram_gb else "any GPU"
     _ok(f"{spec.project}/{spec.name} · {gpu} · root {root}")
+
+
+def _job_secret_values(only: str | None = None) -> dict[str, str]:
+    """The job secrets as the cloud service reads them (TIERHOPPER_JOB_SECRET_<NAME>), with the list of names."""
+    names = credentials.job_secret_names()
+    values = {f"TIERHOPPER_{credentials.JOB_SECRET}_{n}".upper(): v for n in names if only in (None, n)
+              and (v := credentials.get_secret(credentials.JOB_SECRET, n))}
+    if names:
+        values[f"TIERHOPPER_{credentials.JOB_SECRET}_{credentials.JOB_SECRET_INDEX}".upper()] = ",".join(names)
+    return values
+
+
+def _push_job_secret(name: str) -> None:
+    """Full mode: the cloud scheduler starts jobs too, so it gets the secret right away (it restarts with it)."""
+    if not credentials.get_secret("control", "ingest_url"):
+        return  # local mode, or the cloud service was never deployed
+    try:
+        from tierhopper.control_plane import railway
+
+        values = _job_secret_values(only=name)
+        key = f"TIERHOPPER_{credentials.JOB_SECRET}_{name}".upper()
+        own = {key: values.pop(key)}
+        index = values
+        railway.set_variables(index, railway.SERVICE, _checkout())
+        railway.set_variables(own, railway.SERVICE, _checkout(), redeploy=True)
+        _ok("cloud scheduler updated: it restarts with the secret in a minute or two")
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        typer.echo(f"  ! could not update the cloud scheduler ({type(e).__name__}); run: tierhopper control deploy")
+
+
+@secret_app.command("set")
+def secret_set(name: str = typer.Argument(..., help="The variable the job reads, e.g. HF_TOKEN.")) -> None:
+    """Save a secret for jobs (typed hidden). Jobs that list it under `secrets:` get it as an environment variable."""
+    import re
+
+    from tierhopper.spec import SECRET_NAME
+
+    if not re.fullmatch(SECRET_NAME, name) or name.startswith(("TH_", "TIERHOPPER_")):
+        _fail(f"{name!r} is not a usable name: use capitals, digits and _, like HF_TOKEN")
+    value = typer.prompt(f"Value of {name} (hidden)", hide_input=True).strip()
+    if not value:
+        _fail("empty value; nothing was saved")
+    credentials.set_job_secret(name, value)
+    _ok(f"{name} saved in the {credentials.backend()} · jobs with `secrets: [{name}]` receive it")
+    _push_job_secret(name)
+
+
+@secret_app.command("list")
+def secret_list() -> None:
+    """The names of the saved job secrets (never the values)."""
+    names = credentials.job_secret_names()
+    typer.echo("\n".join(names) if names else "no job secrets saved · add one: tierhopper secret set HF_TOKEN")
+
+
+@secret_app.command("delete")
+def secret_delete(name: str) -> None:
+    """Forget a job secret on this computer (the cloud service keeps it until `tierhopper control deploy`)."""
+    if name not in credentials.job_secret_names():
+        _fail(f"{name} is not saved")
+    credentials.delete_job_secret(name)
+    _ok(f"{name} deleted from this computer")
 
 
 @config_app.command("supabase")
@@ -589,6 +653,7 @@ def _cloud_values() -> dict[str, str]:
     provider's login, and the Modal login (kept by Modal's own tool, outside the Keychain)."""
     out = {f"TIERHOPPER_{provider}_{field}".upper(): value for provider, field in CONTROL_SECRETS
            if (value := credentials.get_secret(provider, field))}
+    out |= _job_secret_values()
     with contextlib.suppress(Exception):  # no Modal login here: the cloud then marks Modal as not answering
         from modal.config import config as modal_config
 

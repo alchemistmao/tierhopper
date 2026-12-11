@@ -31,6 +31,33 @@ from pathlib import Path
 EXIT_STOPPED = 75  # stopped early (deadline or preemption) after saving a checkpoint
 
 cfg = json.loads(os.environ.get("TH_RUNNER_CONFIG", "{}"))
+
+
+def _secrets() -> dict:
+    """The job's secrets, handed over by the provider in TH_SECRETS (JSON) or TH_SECRETS_B64. They are taken out
+    of this process's environment at once and given to the job's own process only."""
+    raw = os.environ.pop("TH_SECRETS", None)
+    packed = os.environ.pop("TH_SECRETS_B64", None)
+    if packed and not raw:
+        import base64
+
+        raw = base64.b64decode(packed).decode()
+    try:
+        found = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
+
+
+SECRETS = _secrets()
+MASKED = sorted((v for v in SECRETS.values() if len(v) >= 4), key=len, reverse=True)
+
+
+def mask(text: str) -> str:
+    """A secret the job prints never leaves the machine: not in the log, the heartbeats or the provider's console."""
+    for value in MASKED:
+        text = text.replace(value, "***")
+    return text
 urls = cfg.get("urls", {})
 work = Path.cwd()
 ckpt_dir = work / cfg["checkpoint_dir"] if cfg.get("checkpoint_dir") else None
@@ -271,6 +298,7 @@ def stop_server(server: subprocess.Popen | None) -> None:
 
 def pump(stream, log) -> None:
     for line in stream:
+        line = mask(line)
         sys.stdout.write(line)
         sys.stdout.flush()
         log.write(line)
@@ -287,7 +315,7 @@ def pump(stream, log) -> None:
 def main() -> int:
     global child
     resumed = restore_checkpoint()
-    env = {**os.environ, **cfg.get("env", {}), "TH_RESUMED": "1" if resumed else "0"}
+    env = {**os.environ, **cfg.get("env", {}), **SECRETS, "TH_RESUMED": "1" if resumed else "0"}
     if ckpt_dir:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         env["TH_CHECKPOINT_DIR"] = str(ckpt_dir)

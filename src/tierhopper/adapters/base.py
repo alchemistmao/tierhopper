@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import shlex
 import tarfile
 from dataclasses import dataclass, field
@@ -70,6 +71,13 @@ class AttemptPlan:
                                "fetch it from (tierhopper config r2)")
         return False
     gpu_fallbacks: list[str] = field(default_factory=list)  # slower GPU types to accept if `gpu` has no capacity
+    # The job's secrets (name -> value), set as environment variables for the job only. Never printed or stored.
+    secrets: dict[str, str] = field(default_factory=dict, repr=False)
+
+    def secrets_env(self) -> dict[str, str]:
+        """What a provider puts in the machine's environment for the secrets: one JSON variable the runner unpacks
+        for the job (and masks in every line the job prints)."""
+        return {"TH_SECRETS": json.dumps(self.secrets)} if self.secrets else {}
 
     @property
     def requirements(self) -> str | None:

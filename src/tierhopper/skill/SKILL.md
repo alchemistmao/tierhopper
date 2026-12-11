@@ -38,6 +38,10 @@ outputs: [results/]     # folders/files brought back
 ```
 
 3. The script must write everything it wants back under the `outputs` paths.
+   Secrets (a Hugging Face token for gated models, ...): list the names, `secrets: [HF_TOKEN]`; the job
+   reads them as environment variables. Never put a value in the folder or the yaml. If `submit_job`
+   answers that a secret is not saved, tell the user to run `tierhopper secret set HF_TOKEN` in a terminal
+   (hidden input); never ask for the value in the chat.
 4. Long jobs: add `checkpoint: {dir: checkpoints/, every_minutes: 10}` and make the script resume from
    `$TH_CHECKPOINT_DIR` when `$TH_RESUMED` is `1`. Write checkpoint files atomically (write a temp file,
    then rename) — the job can be stopped at any moment. Write progress (0..1) to `$TH_PROGRESS_FILE`.

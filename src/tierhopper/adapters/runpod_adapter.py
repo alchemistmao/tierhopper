@@ -117,7 +117,8 @@ class RunPodAdapter:
             "gpu": {"id": gpu_id, "count": plan.spec.gpu.count},
             "disk": disk_gb(plan.spec.disk_gb),
             "cloud": "SECURE",
-            "env": {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config)},
+            "env": {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config),
+                    **plan.secrets_env()},
             "entrypoint": ["bash", "-c"],
             "cmd": [script],
         }  # no `queue`: when the GPU has no capacity the call fails and the job moves on

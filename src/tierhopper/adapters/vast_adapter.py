@@ -90,8 +90,10 @@ def _env(plan: AttemptPlan) -> str:
     def b64(text: str) -> str:
         return base64.b64encode(text.encode()).decode()
 
-    return (f"-e TH_PACKAGE_URL_B64={b64(plan.package_url or '')} "
-            f"-e TH_RUNNER_CONFIG_B64={b64(json.dumps(plan.runner_config))}")
+    flags = (f"-e TH_PACKAGE_URL_B64={b64(plan.package_url or '')} "
+             f"-e TH_RUNNER_CONFIG_B64={b64(json.dumps(plan.runner_config))}")
+    secrets = plan.secrets_env().get("TH_SECRETS")
+    return f"{flags} -e TH_SECRETS_B64={b64(secrets)}" if secrets else flags
 
 
 def start_script(plan: AttemptPlan) -> str:

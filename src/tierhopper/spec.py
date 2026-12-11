@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SPEC_FILENAME = "tierhopper.yaml"
+SECRET_NAME = r"[A-Z][A-Z0-9_]{0,63}"
 
 
 class _Strict(BaseModel):
@@ -102,6 +103,23 @@ class JobSpec(_Strict):
                               pattern=r"^[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?(@sha256:[a-f0-9]{64})?$")
     cuda_compiler: bool = False  # full CUDA toolkit (nvcc) for code that compiles GPU kernels at run time
     allow_paid: bool = False
+    # Names of secrets the job reads as environment variables (e.g. HF_TOKEN). Only the names live here: the
+    # values are saved once with `tierhopper secret set NAME` and handed to the job's machine at start.
+    secrets: list[str] = Field(default_factory=list, max_length=16)
+
+    @field_validator("secrets")
+    @classmethod
+    def _secret_names(cls, v: list[str]) -> list[str]:
+        import re
+
+        for name in v:
+            if not re.fullmatch(SECRET_NAME, name):
+                raise ValueError(f"invalid secret name: {name!r} (use capitals, digits and _, like HF_TOKEN)")
+            if name.startswith("TH_") or name.startswith("TIERHOPPER_"):
+                raise ValueError(f"secret name {name!r} is reserved for TierHopper itself")
+        if len(set(v)) != len(v):
+            raise ValueError("a secret is listed twice")
+        return v
 
     @field_validator("apt")
     @classmethod
@@ -115,7 +133,8 @@ class JobSpec(_Strict):
 
     def spec_hash(self) -> str:
         """Stable hash of the fields that affect runtime (used for history-based estimates)."""
-        relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid", "progress", "disk_gb"})
+        relevant = self.model_dump(exclude={"name", "estimate_hours", "allow_paid", "progress", "disk_gb",
+                                            "secrets"})
         if relevant.get("image") is None:
             relevant.pop("image")  # jobs written before `image:` existed keep their hash, and their history
         raw = json.dumps(relevant, sort_keys=True).encode()

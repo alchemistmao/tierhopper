@@ -96,6 +96,8 @@ PAID_OPTIONS = 3  # the cheapest paid choices shown to the owner when asking to 
 CHOICE_TTL = timedelta(minutes=10)
 PRICE_TTL = timedelta(minutes=1)  # a marketplace price read is reused this long
 APPROVAL_GPU_HOURS = 12.0  # ask before a job estimated above this many GPU-hours (env override)
+SECRET_MISSING = ("this job needs the secret{s} {names}, not saved on this computer. Save {it} once (the value "
+                  "is typed hidden, never shown or logged):\n{commands}")
 CREDIT_WORDS = ("quota", "credit", "billing", "payment method", "insufficient funds", "spend limit")
 
 # How an attempt ended -> (end reason, counts as a failure, exclude this provider for the shard)
@@ -149,6 +151,12 @@ def default_blobs() -> Blobs | None:
 
     return storage_r2.R2() if storage_r2.configured() else None
 
+
+
+def secret_missing(names: list[str]) -> str:
+    return SECRET_MISSING.format(s="s" if len(names) > 1 else "", names=", ".join(names),
+                                 it="them" if len(names) > 1 else "it",
+                                 commands="\n".join(f"  tierhopper secret set {n}" for n in names))
 
 class TierHopper:
     def __init__(self, store: Store, adapter_factory: Callable[[str], ProviderAdapter] = get_adapter,
@@ -374,6 +382,9 @@ class TierHopper:
             raise SpecError(PROGRESS_MISSING)
         if spec.progress != "none" and not reports_progress(package):
             raise SpecError(PROGRESS_NOT_CALLED % spec.progress.unit)
+        _, missing = credentials.job_secrets(spec.secrets)
+        if missing:
+            raise SpecError(secret_missing(missing))
         providers = self.store.list_providers()
         stats = self.stats()
         t4_hours, source = self._t4_hours(spec, stats)
@@ -651,6 +662,19 @@ class TierHopper:
             self._complete_shard(job, shard, last, self.store.get_provider(last.provider_id), None)
             return None
         spec = self._spec(job)
+        secrets, missing = credentials.job_secrets(spec.secrets)
+        if missing:  # not on the machine that dispatches (the cloud service needs `tierhopper secret set` again)
+            if job.estimate.get("secret_missing") != missing:
+                fresh_job = self.store.get_job(job.id)
+                fresh_job.estimate["secret_missing"] = job.estimate["secret_missing"] = missing
+                self.store.update_job(fresh_job)
+                self._event(job, "secret_missing", names=missing)
+            return None
+        if job.estimate.get("secret_missing"):
+            fresh_job = self.store.get_job(job.id)
+            fresh_job.estimate.pop("secret_missing", None)
+            job.estimate.pop("secret_missing", None)
+            self.store.update_job(fresh_job)
         providers = self.store.list_providers()
         if not any(a.external_ref for a in attempts):
             # Not started yet: size the job with what is known today, not with the estimate made when it was
@@ -707,7 +731,7 @@ class TierHopper:
                                    runner_config=self._runner_config(job, shard, attempt, cand.provider, spec),
                                    package_url=self._package_url(job),
                                    inline_limit=int(cand.provider.limits.package_inline_mb * 2**20),
-                                   gpu_fallbacks=[g.type for g in cand.alternatives])
+                                   gpu_fallbacks=[g.type for g in cand.alternatives], secrets=secrets)
                 attempt.external_ref = self.adapter(cand.provider).submit(plan)
                 started_on = attempt.external_ref.get("gpu")  # the provider refused the first choice
                 if started_on and started_on != attempt.gpu_type and started_on in {g.type for g in cand.alternatives}:
@@ -1558,7 +1582,8 @@ class TierHopper:
                 "current_step": f"{step['label']} {step['done']} of {step['total']}" if step else None,
                 "last_checkpoint": max((s.checkpoint_at for s in shards if s.checkpoint_at), default=None),
                 "results": job.results_prefix, "stops": stops, "recent_events": events,
-                "held": job.estimate.get("held") if job.status == JobStatus.NEEDS_ATTENTION else None}
+                "held": job.estimate.get("held") if job.status == JobStatus.NEEDS_ATTENTION else None,
+                "waiting_for_secrets": job.estimate.get("secret_missing")}
 
     # ---- reports -------------------------------------------------------------------------------
     def usage_report(self, period: str = "week") -> dict[str, Any]:

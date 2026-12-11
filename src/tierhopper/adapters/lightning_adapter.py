@@ -162,7 +162,8 @@ class LightningAdapter:
             steps.append(apt_step(plan.spec.apt))
         steps.append(pip_step(plan.spec.requirements))
         steps.append(f"python {RUNNER_FILE}")
-        env = {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config)}
+        env = {"TH_PACKAGE_URL": plan.package_url, "TH_RUNNER_CONFIG": json.dumps(plan.runner_config),
+               **plan.secrets_env()}
         # Lightning refuses (403) a machine the account's plan may not start, while smaller ones are allowed
         # (seen 2026-12-08: L40S refused, T4 ran minutes later). So a refused machine means "try the next one".
         refused: list[str] = []
