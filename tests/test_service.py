@@ -561,7 +561,7 @@ def test_where_a_job_folder_can_go_comes_only_from_each_providers_own_limits(tmp
     assert takers(5 * mb, False) == ["modal"]  # without storage: only inside the request, where it fits
     assert takers(150 * mb, False) == []  # ...and nobody takes a big one
     _, rejected = plan_route(spec, providers, {}, package_bytes=5 * mb, storage=False)
-    assert any(r.provider_id == "kaggle" and "up to 0.9 MB" in r.reason for r in rejected)
+    assert any(r.provider_id == "kaggle" and "up to 0.7 MB" in r.reason for r in rejected)
 
     # The accepted size is whatever the connected providers take: 200 MB with storage, 20 MB without.
     assert th._package_limit() == (200 * mb, "Modal") and bare._package_limit() == (20 * mb, "Modal")

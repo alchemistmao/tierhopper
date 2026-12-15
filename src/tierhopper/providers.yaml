@@ -68,7 +68,7 @@ providers:
     max_session_hours: 12
     max_concurrent: 1
     limits:
-      package_inline_mb: 0.9      # the folder is embedded in the script Kaggle runs
+      package_inline_mb: 0.7      # embedded in the script as base64 (+33%); Kaggle refuses a script of 1 MB or more ("The kernel source must be less than 1 megabytes", 2026-12-15)
       package_fetch_mb: 200       # a 195 MB folder was downloaded and ran on 2x T4 in 51 s (2026-12-03)
       custom_image: false         # Kaggle has no such option
       disk_free_gb: 20            # guaranteed by Kaggle's docs (kaggle.com/docs/notebooks, 2026-12-15): 20 GB in /kaggle/working; the extra scratch space is not stated
