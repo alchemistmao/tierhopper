@@ -601,3 +601,18 @@ def test_a_job_that_runs_docker_is_refused_when_sent_not_on_a_paid_machine(tmp_p
     assert store.list_jobs() == [] and vast.submitted == 0
     plain = JobSpec(name="a", entrypoint="python x.py")
     assert JobSpec(name="a", entrypoint="python x.py", docker=True).spec_hash() == plain.spec_hash()
+
+
+def test_a_waiting_job_says_why_no_free_provider_takes_it(tmp_path, monkeypatch):
+    import shutil
+
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    job = tmp_path / "job"
+    shutil.copytree(EXAMPLE, job)
+    (job / "tierhopper.yaml").write_text((job / "tierhopper.yaml").read_text() + "\ndisk_gb: 900\n")
+    job_id = th.submit_job(str(job))["job_id"]
+    th.deny(job_id)  # the owner prefers to wait for a free GPU
+    th.tick()
+    why = store.get_job(job_id).estimate.get("waiting_why") or ""
+    assert store.get_job(job_id).status == "queued" and "900 GB" in why and "Vast" not in why

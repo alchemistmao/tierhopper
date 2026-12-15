@@ -158,6 +158,13 @@ def secret_missing(names: list[str]) -> str:
                                  it="them" if len(names) > 1 else "it",
                                  commands="\n".join(f"  tierhopper secret set {n}" for n in names))
 
+
+def waiting_why(rejected: list, providers: list[Provider]) -> str | None:
+    """Why no free provider takes a waiting job, in one line: each connected free provider and its reason."""
+    names = {p.id: p.name for p in providers if p.status == ProviderStatus.ACTIVE and p.kind != ProviderKind.PAID}
+    parts = [f"{names[r.provider_id]}: {r.reason}" for r in rejected if r.provider_id in names]
+    return "; ".join(parts) or None
+
 class TierHopper:
     def __init__(self, store: Store, adapter_factory: Callable[[str], ProviderAdapter] = get_adapter,
                  results_dir: Path | None = None, blobs: Blobs | None | str = "auto",
@@ -691,7 +698,7 @@ class TierHopper:
         credits = {p.id: self.store.latest_credit(p.id) for p in providers}
         allow_paid = bool(job.spec.get("_allow_paid"))
         left = (job.estimate.get("t4_hours") or 0) * (1 - shard.progress) or None  # what is still to do
-        candidates, _ = plan_route(spec, providers, credits, exclude=exclude, allow_paid=allow_paid,
+        candidates, rejected = plan_route(spec, providers, credits, exclude=exclude, allow_paid=allow_paid,
                                    stats=self.stats(), busy=self._busy(), t4_hours=left,
                                    committed=self._committed(), package_bytes=job.spec.get("_package_bytes"),
                                    storage=self.blobs is not None)
@@ -784,6 +791,11 @@ class TierHopper:
                 and not others_running:
             job.status = JobStatus.QUEUED
             self.store.update_job(job)
+        why = waiting_why(rejected, providers)
+        if why != job.estimate.get("waiting_why"):  # say why it waits, where the owner and the caller look
+            fresh_job = self.store.get_job(job.id)
+            fresh_job.estimate["waiting_why"] = job.estimate["waiting_why"] = why
+            self.store.update_job(fresh_job)
         self._event(job, "waiting", tried=sorted(exclude))
         return None
 
@@ -1585,7 +1597,8 @@ class TierHopper:
                 "last_checkpoint": max((s.checkpoint_at for s in shards if s.checkpoint_at), default=None),
                 "results": job.results_prefix, "stops": stops, "recent_events": events,
                 "held": job.estimate.get("held") if job.status == JobStatus.NEEDS_ATTENTION else None,
-                "waiting_for_secrets": job.estimate.get("secret_missing")}
+                "waiting_for_secrets": job.estimate.get("secret_missing"),
+                "waiting_why": job.estimate.get("waiting_why") if job.status == JobStatus.QUEUED else None}
 
     # ---- reports -------------------------------------------------------------------------------
     def usage_report(self, period: str = "week") -> dict[str, Any]:

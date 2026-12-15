@@ -247,6 +247,7 @@ function explain(job: Row, attempts: Row[], providers: Map<string, Row>): string
       return `${why} · will run on ${on}${job.estimate?.gpu ? ` ${job.estimate.gpu}` : ""}, free`;
     }
     case "queued":
+      if (job.estimate?.waiting_why) return `Waiting · no free GPU takes it now (${job.estimate.waiting_why})`;
       return "Waiting for a free GPU — starts as soon as one frees up";
     case "done": {
       const spent = ordered.reduce((s, a) => s + Number(a.cost_usd || 0), 0);

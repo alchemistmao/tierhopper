@@ -118,8 +118,10 @@ def test_routing_refuses_a_provider_without_the_declared_disk(tmp_path):
     providers = store.list_providers()
     assert plan_route(spec, providers, {})[0]
     taken, rejected = plan_route(spec.model_copy(update={"disk_gb": 60}), providers, {})
-    assert not taken and all("has not been measured yet" in r.reason for r in rejected if r.provider_id in
-                             ("modal", "kaggle"))
+    reasons = {r.provider_id: r.reason for r in rejected}
+    assert not taken and "has not been measured yet" in reasons["modal"] and "gives 20 GB" in reasons["kaggle"]
+    assert [c.provider.id for c in plan_route(spec.model_copy(update={"disk_gb": 20}), providers, {})[0]] == \
+        ["kaggle"]
     assert spec.spec_hash() == spec.model_copy(update={"disk_gb": 60}).spec_hash()
 
 
