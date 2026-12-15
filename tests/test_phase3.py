@@ -648,3 +648,16 @@ def test_free_gpus_get_3_minutes_each_then_the_owner_is_asked_to_pay_or_wait(tmp
     th.deny(job_id)  # "wait": back to the free GPUs, and not asked again
     th.tick()
     assert store.get_job(job_id).status in ("queued", "running") and vast.submitted == 0
+
+
+def test_a_question_to_pay_is_withdrawn_when_a_free_gpu_can_take_the_job(tmp_path, monkeypatch):
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    th, store = _vast_only(tmp_path, monkeypatch, vast)
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    assert store.get_job(job_id).status == "awaiting_approval"  # no free GPU would take it then
+    th.adapter_factory = {"modal": FakeAdapter("modal", [], resets_in_days=1), "kaggle": FakeAdapter(
+        "kaggle", [], resets_in_days=5), "vast": vast}.__getitem__  # now Modal and Kaggle answer
+    th._adapters.clear()
+    th.tick()
+    job = store.get_job(job_id)
+    assert job.status in ("running", "queued") and not job.estimate.get("approval") and vast.submitted == 0

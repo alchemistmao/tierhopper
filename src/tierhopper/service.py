@@ -1116,6 +1116,8 @@ class TierHopper:
                         for attempt in active.get(shard.id, []):
                             self._stop_attempt(job, attempt)
                     continue
+                if job.status == JobStatus.AWAITING_APPROVAL and self._free_after_all(job, shards):
+                    job = self.store.get_job(job.id)  # asked to pay while a free GPU fits: back in line, free
                 for shard in shards:  # a part whose results are saved is finished, whatever else was going on
                     if shard.status != JobStatus.DONE and not active.get(shard.id) \
                             and self._results_saved(job, shard):
@@ -1376,6 +1378,31 @@ class TierHopper:
         self._event(job, "retried", channel=channel, provider=held["provider"])
         self._fill_parallel(job)
         return {"job_id": job.id, "status": self.store.get_job(job_id).status.value, "provider": held["provider"]}
+
+    def _free_after_all(self, job: Job, shards: list[Shard]) -> bool:
+        """A pending question to pay is withdrawn when a free GPU that has not had its turn can take the job
+        (e.g. the question was asked by a process that still had old provider limits). Returns True if so."""
+        request = job.estimate.get("approval") or {}
+        if not request.get("paid") or request.get("approved_at") or request.get("denied_at"):
+            return False
+        waiting = [sh for sh in shards if sh.status == JobStatus.QUEUED]
+        if not waiting:
+            return False
+        providers = self.store.list_providers()
+        credits = {p.id: self.store.latest_credit(p.id) for p in providers}
+        shard = waiting[0]
+        free, _ = plan_route(self._spec(job), providers, credits,
+                             exclude=self._excluded(shard) | self._queue_tried(job, shard), allow_paid=False,
+                             stats=self.stats(), busy=self._busy(), t4_hours=job.estimate.get("t4_hours"),
+                             committed=self._committed(), package_bytes=job.spec.get("_package_bytes"),
+                             storage=self.blobs is not None)
+        if not free:
+            return False
+        fresh = self.store.get_job(job.id)
+        fresh.status, fresh.estimate["approval"] = JobStatus.QUEUED, {}
+        self.store.update_job(fresh)
+        self._event(fresh, "approval_withdrawn", reason=f"{free[0].provider.name} can run it free")
+        return True
 
     def _queue_tried(self, job: Job, shard: Shard) -> set[str]:
         """Providers that gave this part no machine in time since the owner last chose to wait."""
