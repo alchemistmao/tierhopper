@@ -389,6 +389,7 @@ def _queued_on_modal(tmp_path, monkeypatch, kaggle):
     modal = FakeAdapter("modal", [], resets_in_days=9)  # accepted the job, never gives it a machine
     modal.cancelled = 0
     modal.cancel = lambda ref: setattr(modal, "cancelled", modal.cancelled + 1)
+    modal.poll = lambda ref: AttemptState(AttemptStatus.QUEUED)  # Modal itself says: still in its queue
     th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
     th.submit_job(EXAMPLE)
     first = next(iter(store.attempts.values()))
@@ -426,6 +427,9 @@ def test_a_job_that_already_started_on_modal_is_never_moved_for_being_slow(tmp_p
 def test_with_no_other_free_gpu_the_job_keeps_its_place_in_the_modal_queue(tmp_path, monkeypatch):
     kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
     th, store, modal, first = _queued_on_modal(tmp_path, monkeypatch, kaggle)
+    m = store.get_provider("modal")  # a provider that is waited for longer than it is asked to start
+    store.upsert_provider(m.model_copy(update={"limits": m.limits.model_copy(
+        update={"start_minutes": 5, "start_give_up_minutes": 60})}))
     store.upsert_provider(store.get_provider("kaggle").model_copy(update={"status": ProviderStatus.UNAVAILABLE}))
     kaggle.validate_credentials = lambda: ValidationResult(False, "down")
     first.started_at -= timedelta(minutes=6)
@@ -629,6 +633,9 @@ def test_a_run_left_without_a_machine_is_withdrawn_and_a_late_machine_is_told_to
 
     kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
     th, store, modal, first = _queued_on_modal(tmp_path, monkeypatch, kaggle)
+    m = store.get_provider("modal")  # a provider whose two limits differ
+    store.upsert_provider(m.model_copy(update={"limits": m.limits.model_copy(
+        update={"start_minutes": 5, "start_give_up_minutes": 60})}))
     store.upsert_provider(store.get_provider("kaggle").model_copy(update={"status": ProviderStatus.UNAVAILABLE}))
     kaggle.validate_credentials = lambda: ValidationResult(False, "down")
     first.started_at -= timedelta(minutes=30)  # past start_minutes, nowhere else to go: keeps its place
@@ -646,3 +653,13 @@ def test_a_run_left_without_a_machine_is_withdrawn_and_a_late_machine_is_told_to
                                  ingest.token_for(first.id, "s3cret-value"))
     assert answer.get("stop") is True  # the machine that shows up late does not run the work again
 
+
+
+def test_a_machine_the_provider_has_started_is_not_taken_away_while_it_installs(tmp_path, monkeypatch):
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=1)
+    th, store, modal, first = _queued_on_modal(tmp_path, monkeypatch, kaggle)
+    modal.poll = lambda ref: AttemptState(AttemptStatus.RUNNING)  # a machine, still installing packages
+    first.started_at -= timedelta(minutes=4)
+    store.update_attempt(first)
+    th.tick()
+    assert not modal.cancelled and not store.get_attempt(first.id).status.terminal

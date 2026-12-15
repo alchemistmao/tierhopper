@@ -1377,6 +1377,13 @@ class TierHopper:
         self._fill_parallel(job)
         return {"job_id": job.id, "status": self.store.get_job(job_id).status.value, "provider": held["provider"]}
 
+    def _queue_tried(self, job: Job, shard: Shard) -> set[str]:
+        """Providers that gave this part no machine in time since the owner last chose to wait."""
+        since = (job.estimate.get("approval") or {}).get("denied_at")
+        return {a.provider_id for a in self.store.list_attempts(shard.id)
+                if (a.message or "").startswith(NO_GPU_PREFIX) and a.ended_at
+                and (not since or a.ended_at.isoformat() > since)}
+
     def _left_waiting(self, job: Job, shard: Shard, attempt: Attempt, provider: Provider,
                       adapter: ProviderAdapter) -> bool:
         """The provider accepted the run but has given it no machine. Two limits, both from the provider's data:
@@ -1384,13 +1391,23 @@ class TierHopper:
         past `start_give_up_minutes` the run is withdrawn whatever else, so it stops holding the provider's
         slot, and the part goes back to the queue."""
         ref, limits = attempt.external_ref, provider.limits
-        if not ref.get("beats") or ref.get("heard") or attempt.end_reason:
+        if not ref.get("beats") or ref.get("heard") or ref.get("machine") or attempt.end_reason:
             return False  # no way to know (no heartbeats), or the machine did report in
         waited = (now() - attempt.started_at).total_seconds() / 60
         give_up = waited >= limits.start_give_up_minutes
         if not give_up and (limits.start_minutes is None or waited < limits.start_minutes):
             return False
-        elsewhere = self._excluded(shard) | {provider.id}
+        try:  # the provider's own word first: a machine that is installing has not reported in yet, but it exists
+            started = adapter.poll(ref).status not in (AttemptStatus.QUEUED, AttemptStatus.SUBMITTED)
+        except Exception:  # noqa: BLE001 - no answer: judge by the heartbeats alone
+            started = False
+        if started:
+            attempt.external_ref = {**ref, "machine": True}
+            self.store.update_attempt(attempt)
+            return False
+        # Every free provider that already left this part in its queue during this wait is skipped, so the part
+        # goes round the free ones once and then, with none left, the owner is asked about a paid machine.
+        elsewhere = self._excluded(shard) | self._queue_tried(job, shard) | {provider.id}
         if not give_up:
             providers = self.store.list_providers()
             credits = {p.id: self.store.latest_credit(p.id) for p in providers}

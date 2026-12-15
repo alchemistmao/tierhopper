@@ -40,8 +40,8 @@ providers:
       package_inline_mb: 20       # 25 MB arrived intact as a function argument (2026-12-03); 200 MB crashed
       package_fetch_mb: 200       # a 195 MB folder was downloaded and ran on a T4 (2026-12-03)
       custom_image: true          # public PyTorch image ran on a T4 (2026-11-26)
-      start_minutes: 5            # normally seconds; longer means its queue
-      start_give_up_minutes: 60
+      start_minutes: 3            # owner's rule (2026-12-15): a free GPU that has not started in 3 minutes, try the next free one
+      start_give_up_minutes: 3
     spend_cap_usd: 0
     validation_test: gpu-smoke-30s
 
@@ -72,8 +72,8 @@ providers:
       package_fetch_mb: 200       # a 195 MB folder was downloaded and ran on 2x T4 in 51 s (2026-12-03)
       custom_image: false         # Kaggle has no such option
       disk_free_gb: 20            # guaranteed by Kaggle's docs (kaggle.com/docs/notebooks, 2026-12-15): 20 GB in /kaggle/working; the extra scratch space is not stated
-      start_minutes: 30           # minutes in its queue are normal
-      start_give_up_minutes: 120  # a run sat queued for 10 hours on 2026-12-03 and blocked the account's slot
+      start_minutes: 3            # owner's rule (2026-12-15): a free GPU that has not started in 3 minutes, try the next free one
+      start_give_up_minutes: 3    # a run sat queued for 10 hours on 2026-12-03 and blocked the account's slot
     spend_cap_usd: 0
     validation_test: gpu-smoke-30s
 
@@ -105,8 +105,8 @@ providers:
       package_fetch_mb: 20        # the size its runs were seen with; bigger is unverified
       custom_image: false         # the adapter starts its own fixed image
       disk_free_gb: 353           # 353.4 GB free when a job started on a T4 (2026-12-08)
-      start_minutes: 15
-      start_give_up_minutes: 120
+      start_minutes: 3            # owner's rule (2026-12-15): a free GPU that has not started in 3 minutes, try the next free one
+      start_give_up_minutes: 3
     spend_cap_usd: 0
     validation_test: gpu-smoke-30s
 

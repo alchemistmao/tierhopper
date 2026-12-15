@@ -616,3 +616,35 @@ def test_a_waiting_job_says_why_no_free_provider_takes_it(tmp_path, monkeypatch)
     th.tick()
     why = store.get_job(job_id).estimate.get("waiting_why") or ""
     assert store.get_job(job_id).status == "queued" and "900 GB" in why and "Vast" not in why
+
+
+def test_free_gpus_get_3_minutes_each_then_the_owner_is_asked_to_pay_or_wait(tmp_path, monkeypatch):
+    from test_service import AttemptState
+
+    import tierhopper.routing as routing
+    from tierhopper import credentials, ingest
+
+    monkeypatch.setattr(ingest, "ingest_secret", lambda: "s3cret-value")
+    monkeypatch.setattr(credentials, "get_secret", lambda *a, **k: "https://ingest.example")
+    monkeypatch.setattr(routing, "IMPLEMENTED", routing.IMPLEMENTED | {"vast"})
+    queued = lambda ref: AttemptState(AttemptStatus.QUEUED)  # noqa: E731 - neither free queue ever moves
+    modal, kaggle = FakeAdapter("modal", [], resets_in_days=9), FakeAdapter("kaggle", [], resets_in_days=1)
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    for a in (modal, kaggle):
+        a.poll, a.cancel = queued, (lambda ref: None)
+    th, store = make(tmp_path, modal, kaggle, blobs=FakeBlobs())
+    th.adapter_factory = {"modal": modal, "kaggle": kaggle, "vast": vast}.__getitem__
+    store.upsert_provider(store.get_provider("vast").model_copy(update={"status": ProviderStatus.ACTIVE}))
+    job_id = th.submit_job(EXAMPLE)["job_id"]
+    for expected in ("modal", "kaggle"):
+        live = [a for a in store.attempts.values() if not a.status.terminal]
+        assert [a.provider_id for a in live] == [expected]
+        live[0].started_at -= timedelta(minutes=4)
+        store.update_attempt(live[0])
+        th.tick()
+    job = store.get_job(job_id)
+    assert job.status == "awaiting_approval" and job.estimate["approval"]["paid"]["provider"] == "vast"
+    assert vast.submitted == 0 and not [a for a in store.attempts.values() if not a.status.terminal]
+    th.deny(job_id)  # "wait": back to the free GPUs, and not asked again
+    th.tick()
+    assert store.get_job(job_id).status in ("queued", "running") and vast.submitted == 0
