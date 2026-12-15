@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 
 from tierhopper.control_plane.web import build_api, service
 
-TICK_EVERY = timedelta(minutes=5)
+TICK_EVERY = timedelta(minutes=1)  # free GPUs get 3 minutes to start: look often
 
 
 def last_slot(now: datetime, hour: int, weekday: int | None = None) -> datetime:
@@ -95,6 +94,14 @@ class Scheduler:
     def __init__(self, todo: list[Task], clock: Callable[[], datetime] = lambda: datetime.now(UTC)):
         self.todo, self.clock = todo, clock
         self.state: dict[str, dict] = {}
+        self._wake = threading.Event()
+
+    def wake(self) -> None:
+        """A job was handed over or changed: make the scheduler pass now, not at its next turn."""
+        for task in self.todo:
+            if task.name == "tick":
+                task.last = datetime.min.replace(tzinfo=UTC)
+        self._wake.set()
 
     def run_due(self) -> list[str]:
         ran = []
@@ -116,7 +123,8 @@ class Scheduler:
     def forever(self, pause_s: float = 20) -> None:
         while True:
             self.run_due()
-            time.sleep(pause_s)
+            self._wake.wait(pause_s)
+            self._wake.clear()
 
     def health(self) -> dict:
         return {"scheduler": self.state}
@@ -127,8 +135,8 @@ def main() -> None:
 
     scheduler = Scheduler(tasks(datetime.now(UTC)))
     threading.Thread(target=scheduler.forever, name="scheduler", daemon=True).start()
-    uvicorn.run(build_api(health=scheduler.health), host="0.0.0.0", port=int(os.environ.get("PORT", "8080")),
-                log_level="warning")
+    uvicorn.run(build_api(health=scheduler.health, wake=scheduler.wake), host="0.0.0.0",
+                port=int(os.environ.get("PORT", "8080")), log_level="warning")
 
 
 if __name__ == "__main__":

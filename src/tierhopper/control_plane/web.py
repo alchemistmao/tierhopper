@@ -5,6 +5,7 @@
     POST /action                    performs the confirmed action
     POST /api/jobs/{id}/{action}    the dashboard's buttons, authenticated by the dashboard secret
     POST /api/command               the dashboard's natural-language palette (never changes state)
+    POST /api/dispatch              a process handed a job over: the scheduler passes now
     GET  /health                    is the service up, and when did the scheduler last pass
 
 Handlers are plain functions on purpose: FastAPI runs them in its thread pool, so a slow provider call in one
@@ -27,7 +28,8 @@ def service():
     return TierHopper(store, notifier=notify.Notifier(store))
 
 
-def build_api(make_service: Callable[[], Any] = service, health: Callable[[], dict] | None = None):
+def build_api(make_service: Callable[[], Any] = service, health: Callable[[], dict] | None = None,
+              wake: Callable[[], None] | None = None):
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     def bearer(request: Request) -> str:
@@ -44,6 +46,15 @@ def build_api(make_service: Callable[[], Any] = service, health: Callable[[], di
     @api.get("/health")
     def healthcheck() -> dict:
         return {"ok": True, **(health() if health else {})}
+
+    @api.post("/api/dispatch")
+    def dispatch(request: Request) -> Any:
+        """A TierHopper process handed a job over: the scheduler decides and starts it now."""
+        if not authorized(request):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if wake:
+            wake()
+        return {"ok": True}
 
     @api.post("/ingest")
     def ingest(request: Request, body: dict = Body(...)) -> dict:  # noqa: B008 - FastAPI's way to read a body

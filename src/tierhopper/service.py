@@ -168,7 +168,8 @@ def waiting_why(rejected: list, providers: list[Provider]) -> str | None:
 class TierHopper:
     def __init__(self, store: Store, adapter_factory: Callable[[str], ProviderAdapter] = get_adapter,
                  results_dir: Path | None = None, blobs: Blobs | None | str = "auto",
-                 packages_dir: Path | None = None, sync: bool = True, notifier: Any = None) -> None:
+                 packages_dir: Path | None = None, sync: bool = True, notifier: Any = None,
+                 handoff: bool | None = None) -> None:
         results_dir = results_dir or config.results_dir()
         packages_dir = packages_dir or config.packages_dir()
         self.store = store
@@ -182,6 +183,12 @@ class TierHopper:
         self._prices: dict[tuple, tuple[datetime, float | None]] = {}
         if sync:
             sync_registry(store)
+        # Hand-off: where a cloud service runs, it alone decides where jobs run, when they move and when to ask
+        # to pay. Every other process (the MCP of each session, the CLI) only hands jobs over and reads state,
+        # so a process started days ago, with old code or old data, can never decide anything.
+        self.handoff = handoff if handoff is not None else (
+            place() != "cloud" and type(store).__name__ == "SupabaseStore"
+            and bool(credentials.get_secret("control", "ingest_url")))
 
     def adapter(self, provider: Provider) -> ProviderAdapter:
         if provider.adapter not in self._adapters:
@@ -397,6 +404,16 @@ class TierHopper:
         providers = self.store.list_providers()
         stats = self.stats()
         t4_hours, source = self._t4_hours(spec, stats)
+        if self.handoff and not dry_run:
+            if not any(p.status == ProviderStatus.ACTIVE for p in providers):
+                raise SetupNeeded(NO_PROVIDER)
+            job = self._create_job(spec, root, package, {"t4_hours": t4_hours, "source": source,
+                                                         "handed_over": True}, [])
+            self.wake_cloud()
+            return {"job_id": job.id, "status": job.status.value, "needs_approval": None,
+                    "approve_command": None, "providers": [], "plan": [], "not_used": {},
+                    "estimate": job.estimate, "shards": len(self.store.list_shards(job.id)),
+                    "checkpoints": self.blobs is not None}
         candidates, rejected = plan_route(spec, providers, self._routing_credits(providers, refresh=True),
                                           stats=stats, busy=self._busy(), t4_hours=t4_hours,
                                           committed=self._committed(),
@@ -415,16 +432,49 @@ class TierHopper:
         if dry_run:
             return {"dry_run": True, "needs_approval": reason, **base}
 
+        job = self._create_job(spec, root, package, estimate, plan, items)
+        self._begin(job, spec, providers, candidates, reason)
+        job = self.store.get_job(job.id)
+        reason = (job.estimate.get("approval") or {}).get("reason") if job.status == JobStatus.AWAITING_APPROVAL \
+            else None
+        running = [a for s in self.store.list_shards(job.id) for a in self.store.list_attempts(s.id)
+                   if a.external_ref]  # machines really started, not withdrawn claims
+        return {"job_id": job.id, "status": job.status.value, "needs_approval": reason,
+                "approve_command": f"tierhopper approve {job.id}" if reason else None,
+                "providers": sorted({a.provider_id for a in running}), **base}
+
+    def _create_job(self, spec: JobSpec, root: Path, package: bytes, estimate: dict, plan: list,
+                    items: list | None = None) -> Job:
+        items = items if items is not None else shard_items(spec, root)
         project = self.store.get_or_create_project(spec.project)
         job = Job(project_id=project.id, name=spec.name,
-                  spec=spec.model_dump() | {"_root": str(root),
-                                            "_package_bytes": len(package)},
+                  spec=spec.model_dump() | {"_root": str(root), "_package_bytes": len(package)},
                   spec_hash=spec.spec_hash(), estimate=estimate)
         self._save_package(job, package)
         self.store.create_job(job)
         for idx, chunk in enumerate(items):
             self.store.create_shard(Shard(job_id=job.id, idx=idx, total=len(items), items=chunk))
         self._event(job, "submitted", plan=plan, shards=len(items))
+        return job
+
+    def _start_handed_over(self, job: Job) -> None:
+        """The cloud service takes a job another process handed over: the same first decision submit makes."""
+        fresh = self.store.get_job(job.id)
+        if not fresh.estimate.pop("handed_over", None) or fresh.status != JobStatus.QUEUED:
+            return
+        self.store.update_job(fresh)
+        spec, providers, stats = self._spec(fresh), self.store.list_providers(), self.stats()
+        t4_hours, source = self._t4_hours(spec, stats)
+        candidates, _ = plan_route(spec, providers, self._routing_credits(providers, refresh=True),
+                                   stats=stats, busy=self._busy(), t4_hours=t4_hours,
+                                   committed=self._committed(), package_bytes=fresh.spec.get("_package_bytes"),
+                                   storage=self.blobs is not None)
+        fresh.estimate.update(self._estimate(candidates[0] if candidates else None, stats, t4_hours, source))
+        self.store.update_job(fresh)
+        self._begin(fresh, spec, providers, candidates, self._approval_reason(fresh.estimate))
+
+    def _begin(self, job: Job, spec: JobSpec, providers: list[Provider], candidates: list, reason: str | None
+               ) -> None:
         if reason and not candidates:
             # Too big for the automatic limit AND nothing free can run it: one question (pay, or wait for
             # free credit), not a size question followed by a payment question.
@@ -438,12 +488,19 @@ class TierHopper:
             self._request_approval(job, reason)
         else:
             self._fill_parallel(job)
-        job = self.store.get_job(job.id)
-        running = [a for s in self.store.list_shards(job.id) for a in self.store.list_attempts(s.id)
-                   if a.external_ref]  # machines really started, not withdrawn claims
-        return {"job_id": job.id, "status": job.status.value, "needs_approval": reason,
-                "approve_command": f"tierhopper approve {job.id}" if reason else None,
-                "providers": sorted({a.provider_id for a in running}), **base}
+
+    def wake_cloud(self) -> None:
+        """Tell the cloud service there is something to decide now, instead of at its next pass."""
+        base = (credentials.get_secret("control", "ingest_url") or "").removesuffix("/ingest")
+        key = credentials.get_secret("control", "dashboard_secret")
+        if not base or not key:
+            return
+        import urllib.request
+
+        req = urllib.request.Request(f"{base}/api/dispatch", data=b"{}", method="POST",
+                                     headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+        with contextlib.suppress(Exception):  # the next pass (one minute at most) does it anyway
+            urllib.request.urlopen(req, timeout=5).close()  # noqa: S310 - our own https service
 
     def _t4_hours(self, spec: JobSpec, stats: dict) -> tuple[float | None, str]:
         """The job's size in T4-equivalent GPU-hours: measured from earlier runs of the same job, else exactly
@@ -650,6 +707,9 @@ class TierHopper:
         return started
 
     def _dispatch(self, job: Job, shard: Shard, exclude: set[str] | None = None) -> Attempt | None:
+        if self.handoff:  # only the cloud service starts machines
+            self.wake_cloud()
+            return None
         exclude = set(exclude or ())
         # Re-read: a pause/cancel or another scheduler may have acted since the caller loaded the job.
         current = self.store.get_job(job.id)
@@ -1092,6 +1152,9 @@ class TierHopper:
     def tick(self) -> dict[str, int]:
         """One scheduler pass: poll running attempts, hop where needed, dispatch waiting shards."""
         polled = dispatched = errors = 0
+        if self.handoff:  # the cloud service makes the passes; here, only ask it to make one now
+            self.wake_cloud()
+            return {"polled": 0, "dispatched": 0, "errors": 0}
         with contextlib.suppress(Exception):  # housekeeping must never block scheduling
             self.store.prune_telemetry(now() - timedelta(days=14))
         with contextlib.suppress(Exception):
@@ -1115,6 +1178,9 @@ class TierHopper:
                     for shard in shards:
                         for attempt in active.get(shard.id, []):
                             self._stop_attempt(job, attempt)
+                    continue
+                if job.estimate.get("handed_over"):
+                    self._start_handed_over(job)
                     continue
                 if job.status == JobStatus.AWAITING_APPROVAL and self._free_after_all(job, shards):
                     job = self.store.get_job(job.id)  # asked to pay while a free GPU fits: back in line, free
@@ -1616,7 +1682,7 @@ class TierHopper:
         return {"job_id": job.id, "name": job.name, "status": job.status.value, "attempts": out}
 
     def job_status(self, job_id: str, refresh: bool = True) -> dict[str, Any]:
-        job = self.refresh_job(job_id) if refresh else self.store.get_job(job_id)
+        job = self.refresh_job(job_id) if refresh and not self.handoff else self.store.get_job(job_id)
         stops = []
         for shard in self.store.list_shards(job.id):
             for a in self.store.list_attempts(shard.id):

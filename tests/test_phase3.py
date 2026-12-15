@@ -661,3 +661,26 @@ def test_a_question_to_pay_is_withdrawn_when_a_free_gpu_can_take_the_job(tmp_pat
     th.tick()
     job = store.get_job(job_id)
     assert job.status in ("running", "queued") and not job.estimate.get("approval") and vast.submitted == 0
+
+
+def test_a_process_that_hands_jobs_over_never_decides_and_the_cloud_starts_them(tmp_path, monkeypatch):
+    from test_service import TierHopper
+
+    vast = FakeAdapter("vast", [], resets_in_days=30)
+    cloud, store = _vast_only(tmp_path, monkeypatch, vast)
+    modal = FakeAdapter("modal", [], resets_in_days=1)
+    kaggle = FakeAdapter("kaggle", [], resets_in_days=5)
+    cloud.adapter_factory = {"modal": modal, "kaggle": kaggle, "vast": vast}.__getitem__
+    woken = []
+    client = TierHopper(store, adapter_factory=cloud.adapter_factory, blobs=cloud.blobs, sync=False,
+                        handoff=True, packages_dir=cloud.packages_dir, results_dir=cloud.results_dir)
+    client.wake_cloud = lambda: woken.append(1)
+    got = client.submit_job(EXAMPLE)
+    job_id = got["job_id"]
+    assert got["status"] == "queued" and woken and not store.attempts  # handed over: nothing started here
+    client.tick()
+    client.job_status(job_id)
+    assert not store.attempts and store.get_job(job_id).estimate.get("handed_over")
+    cloud.tick()  # the one place that decides
+    job = store.get_job(job_id)
+    assert not job.estimate.get("handed_over") and job.status == "running" and len(store.attempts) == 1

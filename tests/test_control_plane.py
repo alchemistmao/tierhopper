@@ -54,7 +54,7 @@ def test_the_scheduler_passes_at_once_then_every_five_minutes_and_survives_a_fai
 
 def test_the_real_task_list_keeps_the_times_it_had():
     by_name = {t.name: t for t in tasks(at(8, 10, 0))}
-    assert by_name["tick"].every == timedelta(minutes=5) and by_name["tick"].due(at(8, 10, 0))
+    assert by_name["tick"].every == timedelta(minutes=1) and by_name["tick"].due(at(8, 10, 0))
     assert (by_name["morning check"].hour, by_name["morning check"].weekday) == (11, None)
     assert (by_name["weekly discovery"].hour, by_name["weekly discovery"].weekday) == (11, 0)
     assert (by_name["weekly summary"].hour, by_name["weekly summary"].weekday) == (12, 0)
