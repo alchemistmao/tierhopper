@@ -44,13 +44,18 @@ class SupabaseStore:
     # providers — static limits not stored in the table come from providers.yaml
     def _with_static(self, row: dict) -> Provider:
         provider = Provider.model_validate(row)
-        if self._static is None:
-            from tierhopper.registry import load_registry
+        from tierhopper.registry import DEFAULT_REGISTRY, load_registry
 
+        try:  # read again whenever providers.yaml changed: a long-running process must not keep old limits
+            stamp = DEFAULT_REGISTRY.stat().st_mtime
+        except OSError:
+            stamp = None
+        if self._static is None or stamp != getattr(self, "_static_stamp", None):
             try:
                 self._static = {p.id: p for p in load_registry()}
-            except OSError:
-                self._static = {}
+            except (OSError, ValueError):
+                self._static = self._static or {}
+            self._static_stamp = stamp
         seed = self._static.get(provider.id)
         if seed is not None:
             provider.max_concurrent = seed.max_concurrent
